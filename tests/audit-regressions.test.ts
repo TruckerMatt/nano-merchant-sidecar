@@ -147,17 +147,19 @@ describe("S2: signing only on verified data", () => {
   });
 
   it("refuses block contents that do not match the frontier hash", async () => {
+    let lie = false;
     const s = await start({
       sweepTo: COLD,
       fetchImpl: node.fetch((b) => {
         const real = b.action === "block_info" ? node.handle(b) : undefined;
-        if (!real || real.subtype !== "receive" || !node.processed.length) return undefined;
+        if (!lie || !real || real.subtype !== "receive") return undefined;
         return { ...real, contents: { ...real.contents, balance: "1" } };
       }),
     });
     const inv = await s.createInvoice({ amountXno: "5" });
     node.pay(inv.depositAddress, xnoToRaw("2"));
     await s.settler.recheckInvoice(inv.id);
+    lie = true;
     await expect(s.settler.sweepInvoice(inv.id)).rejects.toThrow(/do not match hash/);
     expect(node.processed.length).toBe(1);
   });
