@@ -7,7 +7,10 @@ import {
   normalizeNanoAddress,
 } from "./types";
 
-const DEV_POW_THRESHOLD = 0xfff0000000000000n;
+/** Nano mainnet work thresholds (epoch 2) and the light nano-devnet one. */
+export const WORK_THRESHOLD_SEND = 0xfffffff800000000n;
+export const WORK_THRESHOLD_RECEIVE = 0xfffffe0000000000n;
+export const DEV_POW_THRESHOLD = 0xfff0000000000000n;
 
 function bytesToLeUint64(bytes: Uint8Array): bigint {
   let result = 0n;
@@ -15,6 +18,15 @@ function bytesToLeUint64(bytes: Uint8Array): bigint {
     result = (result << 8n) | BigInt(bytes[i]);
   }
   return result;
+}
+
+/** Checks a work nonce locally: blake2b-8(reverse(work) || root) as LE uint64 >= threshold. */
+export function isValidWork(rootHex: string, workHex: string, threshold: bigint): boolean {
+  if (!HEX_64_RE.test(rootHex) || !/^[0-9a-fA-F]{16}$/.test(workHex)) return false;
+  const input = new Uint8Array(40);
+  input.set(hexToBytes(workHex).reverse(), 0);
+  input.set(hexToBytes(rootHex), 8);
+  return bytesToLeUint64(blake2b(input, 8)) >= threshold;
 }
 
 export function generateLocalDevWork(

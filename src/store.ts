@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import {
+  appendFileSync,
   closeSync,
   existsSync,
   fsyncSync,
@@ -20,7 +21,9 @@ import type {
 } from "./types";
 import { HEX_64_RE, isValidNanoAddress, rawToXno, UINT_RE } from "./types";
 
-const MAX_DELIVERIES = 200;
+const MAX_DELIVERED = 200;
+const MAX_FAILED = 1000;
+const SAVE_SOON_MS = 250;
 const MAX_ACCOUNT_INDEX = 2_147_483_647;
 const INVOICE_ID_RE = /^inv_[0-9a-f]{20}$/;
 const VALID_STATUSES = new Set<InvoiceStatus>([
@@ -44,6 +47,49 @@ function isHex64Array(v: unknown): v is string[] {
   return Array.isArray(v) && v.every((item) => typeof item === "string" && HEX_64_RE.test(item));
 }
 
+function isRecordOf(v: unknown, check: (key: string, value: unknown) => boolean): boolean {
+  return (
+    !!v &&
+    typeof v === "object" &&
+    !Array.isArray(v) &&
+    Object.entries(v).every(([key, value]) => check(key, value))
+  );
+}
+
+function isHex64(v: unknown): boolean {
+  return typeof v === "string" && HEX_64_RE.test(v);
+}
+
+function isPendingBlock(v: unknown): boolean {
+  if (!v || typeof v !== "object") return false;
+  const p = v as Record<string, unknown>;
+  const b = p.block as Record<string, unknown> | undefined;
+  return (
+    (p.kind === "sweep" || (p.kind === "receive" && isHex64(p.source))) &&
+    isHex64(p.hash) &&
+    !!b &&
+    typeof b === "object" &&
+    b.type === "state" &&
+    ["account", "previous", "representative", "balance", "link", "signature", "work"].every(
+      (k) => typeof b[k] === "string"
+    )
+  );
+}
+
+/** Makes a rename durable. Windows cannot fsync a directory, so failures are ignored. */
+function fsyncDirectory(dir: string): void {
+  if (process.platform === "win32") return;
+  let fd: number | undefined;
+  try {
+    fd = openSync(dir, "r");
+    fsyncSync(fd);
+  } catch {
+    // Not supported on this filesystem
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 export class InvoiceStore {
   private readonly stateFile?: string;
   private readonly seedFingerprint: string;
@@ -51,6 +97,7 @@ export class InvoiceStore {
   private readonly invoices = new Map<string, InvoiceRecord>();
   private readonly byAddress = new Map<string, string>();
   private deliveries: WebhookDeliveryRecord[] = [];
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: { stateFile?: string; seedFingerprint: string }) {
     this.stateFile = options.stateFile;
@@ -167,6 +214,17 @@ export class InvoiceStore {
           }
         }
       }
+      if (
+        (inv.receivedAtByTx !== undefined &&
+          !isRecordOf(inv.receivedAtByTx, (k, v) => HEX_64_RE.test(k) && Number.isFinite(v))) ||
+        (inv.pocketedByTx !== undefined &&
+          !isRecordOf(inv.pocketedByTx, (k, v) => HEX_64_RE.test(k) && isHex64(v))) ||
+        (inv.pendingBlock !== undefined && !isPendingBlock(inv.pendingBlock)) ||
+        (inv.needsSettlement !== undefined && typeof inv.needsSettlement !== "boolean") ||
+        (inv.eventSequence !== undefined && !Number.isSafeInteger(inv.eventSequence))
+      ) {
+        throw new Error("Invalid settlement data in state file");
+      }
       if (this.invoices.has(inv.id)) {
         throw new Error(`Duplicate invoice id in state file: ${inv.id}`);
       }
@@ -190,7 +248,7 @@ export class InvoiceStore {
     }
 
     const validDeliveries: WebhookDeliveryRecord[] = [];
-    for (const d of data.deliveries.slice(-MAX_DELIVERIES)) {
+    for (const d of data.deliveries) {
       if (
         !d ||
         typeof d !== "object" ||
@@ -206,7 +264,9 @@ export class InvoiceStore {
         typeof d.status !== "string" ||
         !VALID_DELIVERY_STATUSES.has(d.status) ||
         typeof d.createdAt !== "number" ||
-        !Number.isFinite(d.createdAt)
+        !Number.isFinite(d.createdAt) ||
+        (d.body !== undefined && typeof d.body !== "string") ||
+        (d.nextAttemptAt !== undefined && !Number.isFinite(d.nextAttemptAt))
       ) {
         throw new Error("Invalid webhook delivery record in state file");
       }
@@ -217,7 +277,67 @@ export class InvoiceStore {
     this.deliveries = validDeliveries;
   }
 
+  /** Drops the oldest finished deliveries. Pending ones are the outbox and are never dropped. */
+  private trimDeliveries(): void {
+    let delivered = 0;
+    let failed = 0;
+    const kept: WebhookDeliveryRecord[] = [];
+    for (let i = this.deliveries.length - 1; i >= 0; i--) {
+      const d = this.deliveries[i];
+      if (d.status === "delivered" && ++delivered > MAX_DELIVERED) continue;
+      if (d.status === "failed" && ++failed > MAX_FAILED) continue;
+      kept.push(d);
+    }
+    this.deliveries = kept.reverse();
+  }
+
+  /**
+   * Applies `mutate` to an invoice (and to the webhook outbox) and saves everything in one
+   * atomic write. If the write fails, memory is put back as it was and the error is thrown.
+   */
+  public commit(invoice: InvoiceRecord, mutate: () => void): void {
+    const before = structuredClone(invoice);
+    const prevDeliveries = this.deliveries.slice();
+    try {
+      mutate();
+      this.save();
+    } catch (err) {
+      for (const key of Object.keys(invoice)) {
+        delete (invoice as unknown as Record<string, unknown>)[key];
+      }
+      Object.assign(invoice, before);
+      this.deliveries = prevDeliveries;
+      throw err;
+    }
+  }
+
+  /** Saves shortly. Only for bookkeeping whose loss would at worst repeat a webhook attempt. */
+  public saveSoon(): void {
+    if (!this.stateFile || this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      try {
+        this.save();
+      } catch (err) {
+        console.error(
+          `[nano-merchant-sidecar] Could not save state: ${err instanceof Error ? err.message : err}`
+        );
+        this.saveSoon();
+      }
+    }, SAVE_SOON_MS);
+    this.saveTimer.unref?.();
+  }
+
+  public flush(): void {
+    if (this.saveTimer) this.save();
+  }
+
   public save(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.trimDeliveries();
     if (!this.stateFile) return;
     mkdirSync(dirname(this.stateFile), { recursive: true });
     const payload: SerializedSidecarState = {
@@ -225,17 +345,18 @@ export class InvoiceStore {
       nextAccountIndex: this.nextAccountIndex,
       seedFingerprint: this.seedFingerprint,
       invoices: Array.from(this.invoices.values()),
-      deliveries: this.deliveries.slice(-MAX_DELIVERIES),
+      deliveries: this.deliveries,
     };
     const tmp = `${this.stateFile}.tmp-${randomBytes(8).toString("hex")}`;
     let fd: number | undefined;
     try {
       fd = openSync(tmp, "wx", 0o600);
-      writeFileSync(fd, JSON.stringify(payload, null, 2), { encoding: "utf8" });
+      writeFileSync(fd, JSON.stringify(payload), { encoding: "utf8" });
       fsyncSync(fd);
       closeSync(fd);
       fd = undefined;
       renameSync(tmp, this.stateFile);
+      fsyncDirectory(dirname(this.stateFile));
     } catch (err) {
       if (fd !== undefined) {
         try {
@@ -260,8 +381,12 @@ export class InvoiceStore {
     nowSeconds: number;
     orderId?: string;
     metadata?: Record<string, string>;
+    /** Skip every index below this one (they were found to be in use already). */
+    minAccountIndex?: number;
+    /** Runs before the save, so whatever it queues is stored together with the invoice. */
+    onCreate?: (invoice: InvoiceRecord) => void;
   }): InvoiceRecord {
-    const accountIndex = this.nextAccountIndex;
+    const accountIndex = Math.max(this.nextAccountIndex, input.minAccountIndex ?? 0);
     const depositAddress = input.deriveAddress(accountIndex);
     const id = `inv_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
     const record: InvoiceRecord = {
@@ -286,19 +411,57 @@ export class InvoiceStore {
     };
 
     const prevNext = this.nextAccountIndex;
+    const prevDeliveries = this.deliveries.slice();
     this.nextAccountIndex = accountIndex + 1;
     this.invoices.set(id, record);
     this.byAddress.set(depositAddress, id);
     try {
+      input.onCreate?.(record);
       // Persist atomically BEFORE returning so HD index is never reused after restart.
       this.save();
     } catch (err) {
       this.nextAccountIndex = prevNext;
+      this.deliveries = prevDeliveries;
       this.invoices.delete(id);
       this.byAddress.delete(depositAddress);
       throw err;
     }
     return record;
+  }
+
+  public peekNextAccountIndex(): number {
+    return this.nextAccountIndex;
+  }
+
+  /**
+   * Appends invoices to `<stateFile>.archive.jsonl`, then removes them from the live state.
+   * Their HD indexes stay used forever because nextAccountIndex never goes back.
+   */
+  public archive(ids: string[]): void {
+    const records = ids.map((id) => this.invoices.get(id)).filter((i) => i !== undefined);
+    if (!this.stateFile || records.length === 0) return;
+    appendFileSync(
+      `${this.stateFile}.archive.jsonl`,
+      records.map((r) => `${JSON.stringify(r)}\n`).join(""),
+      { encoding: "utf8", mode: 0o600, flush: true }
+    );
+    for (const r of records) {
+      this.invoices.delete(r.id);
+      this.byAddress.delete(r.depositAddress);
+    }
+    try {
+      this.save();
+    } catch (err) {
+      for (const r of records) {
+        this.invoices.set(r.id, r);
+        this.byAddress.set(r.depositAddress, r.id);
+      }
+      throw err;
+    }
+  }
+
+  public all(): InvoiceRecord[] {
+    return Array.from(this.invoices.values());
   }
 
   public get(id: string): InvoiceRecord | undefined {
@@ -329,18 +492,25 @@ export class InvoiceStore {
     );
   }
 
+  /** Adds a delivery to the outbox without saving; use inside `commit` or `onCreate`. */
+  public queueDelivery(delivery: WebhookDeliveryRecord): void {
+    this.deliveries.push(delivery);
+  }
+
+  public getDelivery(id: string): WebhookDeliveryRecord | undefined {
+    return this.deliveries.find((d) => d.id === id);
+  }
+
+  public pendingDeliveries(): WebhookDeliveryRecord[] {
+    return this.deliveries.filter((d) => d.status === "pending");
+  }
+
   public recordDelivery(delivery: WebhookDeliveryRecord): void {
     const snapshot: WebhookDeliveryRecord = { ...delivery };
     const prev = this.deliveries.slice();
     const idx = this.deliveries.findIndex((d) => d.id === snapshot.id);
-    if (idx >= 0) {
-      this.deliveries[idx] = snapshot;
-    } else {
-      this.deliveries.push(snapshot);
-      if (this.deliveries.length > MAX_DELIVERIES) {
-        this.deliveries = this.deliveries.slice(-MAX_DELIVERIES);
-      }
-    }
+    if (idx >= 0) this.deliveries[idx] = snapshot;
+    else this.deliveries.push(snapshot);
     try {
       this.save();
     } catch (err) {
@@ -349,7 +519,11 @@ export class InvoiceStore {
     }
   }
 
+  /** Newest first, without the stored bodies. */
   public listDeliveries(limit = 50): WebhookDeliveryRecord[] {
-    return this.deliveries.slice(-Math.min(MAX_DELIVERIES, Math.max(1, limit))).reverse();
+    return this.deliveries
+      .slice(-Math.min(MAX_DELIVERED + MAX_FAILED, Math.max(1, limit)))
+      .reverse()
+      .map(({ body: _body, ...rest }) => rest);
   }
 }

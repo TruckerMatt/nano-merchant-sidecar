@@ -60,6 +60,33 @@ export interface InvoiceRecord {
   sweepHash?: string;
   sweepHashes?: string[];
   metadata?: Record<string, string>;
+  /** Unix seconds at which the nodes first saw each payment. */
+  receivedAtByTx?: Record<string, number>;
+  /** Payment (source) hash -> our receive block hash. */
+  pocketedByTx?: Record<string, string>;
+  /** Signed block saved before broadcast; only this exact block is ever rebroadcast. */
+  pendingBlock?: PendingBlockRecord;
+  /** Funds were seen that still have to be pocketed or swept. */
+  needsSettlement?: boolean;
+  /** Number of webhook events queued so far for this invoice. */
+  eventSequence?: number;
+}
+
+export interface PendingBlockRecord {
+  kind: "receive" | "sweep";
+  hash: string;
+  block: {
+    type: "state";
+    account: string;
+    previous: string;
+    representative: string;
+    balance: string;
+    link: string;
+    signature: string;
+    work: string;
+  };
+  /** Payment hash being pocketed (receive only). */
+  source?: string;
 }
 
 export type WebhookEventType =
@@ -81,6 +108,10 @@ export interface WebhookDeliveryRecord {
   lastError?: string;
   createdAt: number;
   deliveredAt?: number;
+  /** Exact JSON body; every attempt and every resend sends these same bytes. */
+  body?: string;
+  /** Unix milliseconds of the next attempt while pending. */
+  nextAttemptAt?: number;
 }
 
 export interface MerchantSidecarOptions {
@@ -102,10 +133,22 @@ export interface MerchantSidecarOptions {
   webhookSecret?: string;
   /** Allow loopback webhook URLs (still blocks 169.254.169.254 & private LAN). */
   allowLocalhostWebhooks?: boolean;
-  /** Custom webhook retry delays in ms (default: [0, 1500, 5000, 15000]). */
+  /** Custom webhook retry delays in ms (default: about 28 hours of growing delays). */
   webhookRetryDelaysMs?: number[];
-  /** Path to atomic 0600 JSON state file (persists HD index & invoices across restarts). */
+  /**
+   * Path to atomic 0600 JSON state file (persists HD index, invoices and the webhook outbox).
+   * Required unless `ephemeral` is true.
+   */
   stateFile?: string;
+  /** Keep all state in memory. A restart forgets every invoice: tests and demos only. */
+  ephemeral?: boolean;
+  /**
+   * How many distinct RPC nodes must confirm a payment before it counts
+   * (default: 2, or 1 when only one RPC URL is configured).
+   */
+  rpcQuorum?: number;
+  /** Move closed invoices older than this many days to `<stateFile>.archive.jsonl` (default: off). */
+  archiveAfterDays?: number;
   /** Reconciliation poll interval in ms (default: 5000; 0 disables auto polling). */
   pollIntervalMs?: number;
   /** Fall back to local dev PoW (0xfff0000000000000) if work_generate RPC fails. */

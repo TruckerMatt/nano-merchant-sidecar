@@ -6,7 +6,14 @@ import https from "node:https";
 import type { InvoiceStore } from "./store";
 import type { InvoiceRecord, WebhookDeliveryRecord, WebhookEventType } from "./types";
 
-const DEFAULT_RETRY_DELAYS_MS = [0, 1500, 5000, 15000];
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+/** Delay before each attempt: quick at first, then backing off for about 28 hours in total. */
+const DEFAULT_RETRY_DELAYS_MS = [
+  0, 1500, 5000, 15_000, MINUTE, 5 * MINUTE, 15 * MINUTE, 30 * MINUTE,
+  HOUR, 2 * HOUR, 4 * HOUR, 8 * HOUR, 12 * HOUR,
+];
+const MAX_IN_FLIGHT = 8;
 
 function formatSafeUrl(rawUrl: string): string {
   try {
@@ -349,7 +356,8 @@ export class WebhookDispatcher {
   private readonly fetchImpl?: typeof fetch;
   private readonly nowSeconds: () => number;
   private readonly timeoutMs: number;
-  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly busy = new Set<string>();
   private readonly activeControllers = new Set<AbortController>();
   private readonly inFlight = new Set<Promise<void>>();
   private closed = false;
@@ -371,56 +379,117 @@ export class WebhookDispatcher {
     this.timeoutMs = options.timeoutMs ?? 8000;
   }
 
-  public emit(event: WebhookEventType, invoice: InvoiceRecord): void {
-    if (!this.url || !this.safeDisplayUrl || !this.secret || this.closed) return;
+  private buildBody(
+    id: string,
+    event: WebhookEventType,
+    createdAt: number,
+    sequence: number,
+    invoice: InvoiceRecord
+  ): string {
+    const {
+      pendingBlock: _pendingBlock,
+      needsSettlement: _needsSettlement,
+      eventSequence: _eventSequence,
+      ...data
+    } = invoice;
+    return JSON.stringify({ id, event, createdAt, sequence, data });
+  }
 
-    const deliveryId = `wh_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-    const now = this.nowSeconds();
-    const delivery: WebhookDeliveryRecord = {
-      id: deliveryId,
+  /**
+   * Adds an event to the outbox in memory. The caller must save the store in the same commit
+   * as the invoice change and then call `kick()`.
+   */
+  public enqueue(event: WebhookEventType, invoice: InvoiceRecord): void {
+    if (!this.url || !this.safeDisplayUrl) return;
+    const id = `wh_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    const createdAt = this.nowSeconds();
+    const sequence = (invoice.eventSequence ?? 0) + 1;
+    invoice.eventSequence = sequence;
+    this.store.queueDelivery({
+      id,
       invoiceId: invoice.id,
       event,
       url: this.safeDisplayUrl,
       attempts: 0,
       status: "pending",
-      createdAt: now,
-    };
-    this.store.recordDelivery({ ...delivery });
-
-    const rawBody = JSON.stringify({
-      id: deliveryId,
-      event,
-      createdAt: now,
-      data: { ...invoice },
+      createdAt,
+      body: this.buildBody(id, event, createdAt, sequence, invoice),
+      nextAttemptAt: Date.now() + (this.retryDelaysMs[0] ?? 0),
     });
-
-    this.scheduleAttempt(delivery, rawBody, 0);
   }
 
-  private scheduleAttempt(
-    delivery: WebhookDeliveryRecord,
-    rawBody: string,
-    attemptIdx: number
-  ): void {
-    if (this.closed) return;
-    const delay = this.retryDelaysMs[attemptIdx] ?? 0;
-    const timer = setTimeout(() => {
-      this.timers.delete(timer);
-      const task = this.attemptSend(delivery, rawBody, attemptIdx);
-      this.inFlight.add(task);
-      void task.finally(() => this.inFlight.delete(task));
-    }, delay);
-    timer.unref?.();
-    this.timers.add(timer);
+  /** Queues, saves and sends one event. */
+  public emit(event: WebhookEventType, invoice: InvoiceRecord): void {
+    if (!this.url || this.closed) return;
+    this.store.commit(invoice, () => this.enqueue(event, invoice));
+    this.kick();
   }
 
-  private async attemptSend(
-    delivery: WebhookDeliveryRecord,
-    rawBody: string,
-    attemptIdx: number
-  ): Promise<void> {
-    if (this.closed || !this.url || !this.secret) return;
-    delivery.attempts = attemptIdx + 1;
+  /** Sends a stored delivery again now: same delivery ID, same body, new signature time. */
+  public resend(deliveryId: string): WebhookDeliveryRecord | undefined {
+    if (!this.url) throw new Error("Webhooks are not configured");
+    const delivery = this.store.getDelivery(deliveryId);
+    if (!delivery) return undefined;
+    if (!this.busy.has(deliveryId)) {
+      delivery.status = "pending";
+      delivery.attempts = 0;
+      delivery.nextAttemptAt = Date.now();
+      this.store.save();
+      const timer = this.timers.get(deliveryId);
+      if (timer) clearTimeout(timer);
+      this.timers.delete(deliveryId);
+      this.kick();
+    }
+    const { body: _body, ...rest } = delivery;
+    return rest;
+  }
+
+  /** Schedules every pending delivery in the outbox. Also resumes the outbox after a restart. */
+  public kick(): void {
+    if (!this.url || this.closed) return;
+    const waitingFirstAttempt = new Set<string>();
+    for (const d of this.store.pendingDeliveries()) {
+      // The first attempts for one invoice go out in order; a later retry does not hold up
+      // newer events, so receivers should compare `sequence`.
+      const blocked = waitingFirstAttempt.has(d.invoiceId);
+      if (d.attempts === 0) waitingFirstAttempt.add(d.invoiceId);
+      if (blocked || this.timers.has(d.id) || this.busy.has(d.id)) continue;
+      const step = this.retryDelaysMs[Math.min(d.attempts, this.retryDelaysMs.length - 1)] ?? 0;
+      const wait = Math.min(step, Math.max(0, (d.nextAttemptAt ?? 0) - Date.now()));
+      const timer = setTimeout(() => {
+        this.timers.delete(d.id);
+        // A finished attempt calls kick() again, so a skipped delivery is picked up then.
+        if (this.closed || this.busy.size >= MAX_IN_FLIGHT) return;
+        this.busy.add(d.id);
+        const task = this.attemptSend(d.id).finally(() => {
+          this.busy.delete(d.id);
+          this.inFlight.delete(task);
+          this.kick();
+        });
+        this.inFlight.add(task);
+      }, wait);
+      timer.unref?.();
+      this.timers.set(d.id, timer);
+    }
+  }
+
+  private async attemptSend(deliveryId: string): Promise<void> {
+    const delivery = this.store.getDelivery(deliveryId);
+    if (!delivery || delivery.status !== "pending") return;
+    if (this.closed || !this.url || !this.secret || !this.safeDisplayUrl) return;
+    if (delivery.body === undefined) {
+      // Written by a version that did not store bodies: rebuild it under the same ID.
+      const invoice = this.store.get(delivery.invoiceId);
+      if (!invoice) {
+        delivery.status = "failed";
+        delivery.lastError = "Invoice no longer exists";
+        this.store.saveSoon();
+        return;
+      }
+      delivery.body = this.buildBody(delivery.id, delivery.event, delivery.createdAt, 0, invoice);
+    }
+    const rawBody = delivery.body;
+    delivery.url = this.safeDisplayUrl;
 
     const controller = new AbortController();
     this.activeControllers.add(controller);
@@ -461,50 +530,47 @@ export class WebhookDispatcher {
       }
 
       if (this.closed) return;
+      delivery.attempts += 1;
       delivery.lastHttpStatus = status;
 
       if (status >= 200 && status < 300) {
         delivery.status = "delivered";
         delivery.deliveredAt = this.nowSeconds();
         delivery.lastError = undefined;
-        this.store.recordDelivery({ ...delivery });
+        delivery.nextAttemptAt = undefined;
+        this.store.saveSoon();
         return;
       }
 
-      if (status >= 300 && status < 400) {
-        delivery.status = "failed";
-        delivery.lastError = `Webhook redirect (${status}) blocked`;
-        this.store.recordDelivery({ ...delivery });
-        return;
-      }
-
-      delivery.lastError = `HTTP ${status}`;
+      delivery.lastError =
+        status >= 300 && status < 400 ? `Webhook redirect (${status}) blocked` : `HTTP ${status}`;
     } catch (err) {
       if (this.closed) return;
+      delivery.attempts += 1;
       delivery.lastError = err instanceof Error ? err.message : "Webhook delivery error";
     } finally {
       clearTimeout(timer);
       this.activeControllers.delete(controller);
     }
 
-    if (this.closed) return;
-    if (attemptIdx + 1 < this.retryDelaysMs.length) {
-      this.store.recordDelivery({ ...delivery });
-      this.scheduleAttempt(delivery, rawBody, attemptIdx + 1);
+    if (delivery.attempts < this.retryDelaysMs.length) {
+      delivery.nextAttemptAt = Date.now() + this.retryDelaysMs[delivery.attempts];
     } else {
       delivery.status = "failed";
-      this.store.recordDelivery({ ...delivery });
+      delivery.nextAttemptAt = undefined;
     }
+    this.store.saveSoon();
   }
 
   public async close(): Promise<void> {
     this.closed = true;
-    for (const t of this.timers) clearTimeout(t);
+    for (const t of this.timers.values()) clearTimeout(t);
     this.timers.clear();
     for (const c of this.activeControllers) c.abort();
     this.activeControllers.clear();
     if (this.inFlight.size > 0) {
       await Promise.allSettled(Array.from(this.inFlight));
     }
+    this.store.flush();
   }
 }
