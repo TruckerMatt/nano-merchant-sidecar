@@ -190,6 +190,37 @@ describe("Money is not stranded by a node that falsely accepts our blocks", () =
     expect(node.received(COLD)).toBe(xnoToRaw("5"));
   });
 
+  it("does not report a sweep that a single node confirms", async () => {
+    const shown: Json[] = [];
+    let alone = true;
+    // Node a accepts the sweep and shows it as confirmed. The others never get it.
+    const s = await start((b, url) => {
+      if (!alone) return undefined;
+      if (b.action === "process" && b.subtype === "send") {
+        if (!isA(url)) return down();
+        shown.push(b.block);
+        return { hash: hashOf(b.block) };
+      }
+      const found = isA(url) && b.action === "block_info" && shown.find((x) => hashOf(x) === b.hash);
+      return found ? infoOf(found) : undefined;
+    }, { ...HOOKS, sweepTo: COLD });
+    const inv = await s.createInvoice({ amountXno: "5" });
+    node.pay(inv.depositAddress, xnoToRaw("5"));
+    const sweptEvents = () => s.store.listDeliveries().filter((d) => d.event === "invoice.swept").length;
+    // First as a new block, then as one left over from an earlier pass.
+    for (let i = 0; i < 2; i++) {
+      expect(String(await recheck(s, inv.id))).toMatch(/only 1 of 2 needed nodes confirm it/);
+      expect(shown.length).toBe(i + 1);
+      expect(get(s, inv.id)).toMatchObject({ status: "paid", sweepHashes: [], pendingBlock: { kind: "sweep" } });
+      expect(sweptEvents()).toBe(0);
+    }
+    alone = false;
+    await recheck(s, inv.id);
+    expect(get(s, inv.id).status).toBe("swept");
+    expect(sweptEvents()).toBe(1);
+    expect(node.received(COLD)).toBe(xnoToRaw("5"));
+  });
+
   for (const liarStays of [true, false]) {
     it(`repairs blocks that an older version recorded falsely, ${liarStays ? "while" : "after"} the node lies`, async () => {
       let s = await start((b) => (b.action === "process" ? down() : undefined), { sweepTo: COLD });
@@ -341,6 +372,27 @@ describe("A refused block does not hold up its invoice", () => {
   });
 });
 
+it("signs nothing while the nodes name different last blocks", async () => {
+  let older = "";
+  const s = await start((b, url) =>
+    older && b.action === "account_info" ? (isA(url) ? { frontier: older } : url.includes("b.local") ? down() : undefined) : undefined);
+  const inv = await s.createInvoice({ amountXno: "5" });
+  for (let i = 0; i < 2; i++) {
+    node.pay(inv.depositAddress, xnoToRaw("1"));
+    await recheck(s, inv.id);
+  }
+  // Both are confirmed blocks of ours, but node a is one behind and node b does not answer.
+  older = get(s, inv.id).receiveHashes[0];
+  node.pay(inv.depositAddress, xnoToRaw("1"));
+  node.calls.length = 0;
+  expect(String(await recheck(s, inv.id))).toMatch(/Fewer than 2 RPC nodes agree on the last block/);
+  expect(node.calls.filter((c) => c.action === "process")).toEqual([]);
+  expect(get(s, inv.id).pendingBlock).toBeUndefined();
+  older = "";
+  await recheck(s, inv.id);
+  expect(node.accounts.get(keyOf(inv.depositAddress))?.balance).toBe(xnoToRaw("3"));
+});
+
 // The hash of a block covers its account, previous block, balance and link. Every invoice has
 // its own account, so two invoices can never share a block; one invoice could see one twice.
 describe("A block settles one thing once", () => {
@@ -380,6 +432,21 @@ describe("Listing payments", () => {
     await recheck(s, inv.id);
     expect(get(s, inv.id)).toMatchObject({ status: "paid", latePayment: false });
     expect(node.accounts.get(keyOf(inv.depositAddress))?.balance).toBe(xnoToRaw("5"));
+  });
+
+  it("asks every node before an invoice expires, also when a quorum lists nothing", async () => {
+    const s = await start(async (b, url) => {
+      if (b.action !== "receivable" || b.count !== 50) return undefined;
+      if (!url.includes("c.local")) return { blocks: "" };
+      // Answers last, and is the only one to list the payment.
+      await new Promise((r) => setTimeout(r, 50));
+      return undefined;
+    });
+    const inv = await s.createInvoice({ amountXno: "5", ttlSeconds: 60 });
+    node.pay(inv.depositAddress, xnoToRaw("5"));
+    nowSec += 61;
+    await recheck(s, inv.id);
+    expect(get(s, inv.id)).toMatchObject({ status: "paid", latePayment: false });
   });
 
   it("does not expire an invoice on the word of fewer nodes than the quorum", async () => {
