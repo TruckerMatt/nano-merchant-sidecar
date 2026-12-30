@@ -16,6 +16,8 @@
     "src/index.ts",
     "src/types.ts",
     "src/hd-wallet.ts",
+    "src/state-block.ts",
+    "src/lock.ts",
     "src/store.ts",
     "src/webhooks.ts",
     "src/settler.ts",

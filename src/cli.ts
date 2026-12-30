@@ -20,7 +20,10 @@ OPTIONS:
   --ws-url <url>                Optional live Nano WebSocket URL (e.g. wss://ws.nano.to)
   --webhook-url <url>           Signed webhook endpoint URL
   --allow-localhost-webhooks    Permit loopback webhook URLs (still blocks 169.254/LAN)
-  --state-file <path>           Atomic 0600 JSON state file (recommended!)
+  --state-file <path>           Atomic 0600 JSON state file (required)
+  --ephemeral                   Run without a state file; a restart forgets everything (demos only)
+  --rpc-quorum <n>              RPC nodes that must confirm a payment (default: 2, or 1 with one URL)
+  --archive-after-days <n>      Move closed invoices older than this to <state-file>.archive.jsonl
   --poll-interval <ms>          Reconciliation interval in ms (default: 5000)
   --dev-pow                     Fallback to local dev PoW (for nano-devnet)
   --port <n>                    Listen port (default: 4030)
@@ -55,6 +58,9 @@ async function main() {
   let webhookUrl: string | undefined;
   let allowLocalhostWebhooks = false;
   let stateFile: string | undefined;
+  let ephemeral = false;
+  let rpcQuorum: number | undefined;
+  let archiveAfterDays: number | undefined;
   let pollIntervalMs = 5000;
   let devPow = false;
   let port = 4030;
@@ -74,6 +80,10 @@ async function main() {
     }
     if (arg === "--allow-localhost-webhooks") {
       allowLocalhostWebhooks = true;
+      continue;
+    }
+    if (arg === "--ephemeral") {
+      ephemeral = true;
       continue;
     }
     if (arg === "--dev-pow") {
@@ -101,6 +111,18 @@ async function main() {
       case "--state-file":
         stateFile = val;
         break;
+      case "--rpc-quorum": {
+        const n = Number(val);
+        if (!Number.isInteger(n) || n < 1) throw new Error("--rpc-quorum must be >= 1");
+        rpcQuorum = n;
+        break;
+      }
+      case "--archive-after-days": {
+        const n = Number(val);
+        if (!Number.isFinite(n) || n <= 0) throw new Error("--archive-after-days must be > 0");
+        archiveAfterDays = n;
+        break;
+      }
       case "--poll-interval": {
         const n = Number(val);
         if (!Number.isFinite(n) || n < 0) throw new Error("--poll-interval must be >= 0");
@@ -134,6 +156,11 @@ async function main() {
   delete process.env.NANO_SIDECAR_API_KEY;
   delete process.env.NANO_WEBHOOK_SECRET;
 
+  if (!stateFile && !ephemeral) {
+    throw new Error(
+      "--state-file is required: without it a restart reuses deposit addresses and forgets payments. Use --ephemeral only for demos."
+    );
+  }
   if (!seed) throw new Error("Missing NANO_MERCHANT_SEED environment variable");
   if (!apiKey) throw new Error("Missing NANO_SIDECAR_API_KEY environment variable");
 
@@ -148,6 +175,9 @@ async function main() {
     webhookSecret,
     allowLocalhostWebhooks,
     stateFile,
+    ephemeral,
+    rpcQuorum,
+    archiveAfterDays,
     pollIntervalMs,
     devPow,
     port,
@@ -165,7 +195,7 @@ async function main() {
   }
   if (sweepTo) console.log(`[nano-merchant-sidecar] Auto-sweep enabled -> ${sweepTo}`);
   if (!stateFile) {
-    console.warn("[nano-merchant-sidecar] Warning: no --state-file set (HD index resets on restart!).");
+    console.warn("[nano-merchant-sidecar] Warning: --ephemeral keeps no state; a restart forgets every invoice.");
   }
 
   let closing = false;

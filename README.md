@@ -8,7 +8,8 @@ Accept exact, clean round amounts (e.g., `0.005 XNO`, never `0.005037 XNO`) acro
 
 - **No decimal-offset collisions:** Every invoice gets a deterministic **HD sub-address** (`m/44'/165'/index'` for BIP39 seeds, or legacy index derivation).
 - **Works with every Nano wallet:** Clean amounts work identically in Natrium, Nautilus, Nault, Cake Wallet, and WebNano.
-- **Zero manual pending-block handling:** Watches open invoices via live WebSocket + reconciliation polling, computes PoW, signs real Ed25519 `open`/`receive` blocks, and auto-sweeps settled funds to your cold address.
+- **Zero manual pending-block handling:** Watches invoices via live WebSocket + reconciliation polling, gets PoW from your RPC or work server and checks it locally, signs real Ed25519 `open`/`receive` blocks, and auto-sweeps settled funds to your cold address. (The sidecar itself only computes the light nano-devnet PoW, with `--dev-pow`.)
+- **The RPC node is not trusted with your funds:** Before signing, the sidecar fetches the account's last block, recomputes its hash, and uses only that block's balance. Payment amounts come from hash-verified blocks too.
 - **Non-custodial & tiny:** One lightweight Node.js process with an atomic `0600` JSON state file (no Postgres, no Docker stack, no full node).
 
 ## Quickstart
@@ -26,6 +27,8 @@ npx nano-merchant-sidecar \
   --port 4030
 ```
 
+`--state-file` is required. Losing it means losing the list of invoices and which addresses were handed out, so back it up. `--ephemeral` runs without one, for demos only.
+
 *(Secrets are immediately deleted from `process.env` on startup and never written to disk or API responses.)*
 
 ## REST API
@@ -34,12 +37,13 @@ All `/api/*` admin endpoints require `Authorization: Bearer <NANO_SIDECAR_API_KE
 
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/invoices` | Admin | Create invoice (`{ amountXno, ttlSeconds?, orderId?, metadata? }`) |
+| `POST` | `/api/invoices` | Admin | Create invoice (`{ amountXno, ttlSeconds?, orderId?, metadata? }`); `503` if no RPC node can confirm that the address is unused |
 | `GET` | `/api/invoices` | Admin | List invoices (`?status=`, `?limit=`) |
 | `GET` | `/api/invoices/:id` | Admin | Inspect single invoice (tx hashes, sweep hash, metadata) |
 | `POST` | `/api/invoices/:id/recheck` | Admin | Trigger immediate reconciliation + pocket + sweep |
-| `POST` | `/api/invoices/:id/sweep` | Admin | Manually sweep any balance on an invoice sub-address |
+| `POST` | `/api/invoices/:id/sweep` | Admin | Sweep any balance on an invoice sub-address now, also when only partly paid |
 | `GET` | `/api/webhooks/deliveries` | Admin | View recent webhook delivery attempts & status |
+| `POST` | `/api/webhooks/deliveries/:id/resend` | Admin | Send a stored delivery again (same delivery ID and body) |
 | `GET` | `/checkout/:id` | Public | Hosted dark-mode checkout page (QR + `nano:` + WebNano) |
 | `GET` | `/api/public/invoices/:id` | Public | Safe public invoice status & remaining amount |
 | `GET` | `/api/public/invoices/:id/qr` | Public | Sandboxed SVG QR code for the invoice `nano:` URI |
@@ -60,7 +64,32 @@ const ok = verifyWebhookSignature(
 );
 ```
 
-Events: `invoice.created`, `invoice.partial`, `invoice.paid`, `invoice.swept`, `invoice.expired`, `invoice.late_payment`.
+Events: `invoice.created`, `invoice.partial` (for each partial payment), `invoice.paid`, `invoice.swept`, `invoice.expired`, `invoice.late_payment`.
+
+Each event is saved in the state file in the same write as the invoice change, and is retried for about 28 hours, also across restarts. After that, use the resend endpoint. This means:
+
+- **The same event can arrive more than once.** Deduplicate on the delivery ID (`id` in the body, `X-Nano-Delivery-Id`), which never changes.
+- **Retries can arrive out of order.** The first attempts for an invoice go out in order; compare `sequence` in the body to ignore an older event that arrives late.
+
+## How Payments Are Confirmed
+
+- **RPC quorum:** A payment counts once `--rpc-quorum` different RPC nodes report it as confirmed: 2 by default, or 1 when only one `--rpc-url` is configured. With a single URL you trust that node's word that a payment is confirmed, so run your own node or list several independent ones.
+- **Closed invoices** (expired, swept, or paid without a sweep address) keep being checked: every minute for a day, then every 10 minutes for a week, hourly for a month, and daily after that. Late money is reported and swept.
+- **Late or on time** is decided by when the nodes first saw the payment, so a payment made in time still counts if the sidecar was down.
+- **Lost replies:** A signed block and its hash are saved before broadcast. If the answer is lost, the sidecar looks the block up by hash and only ever rebroadcasts that same block.
+- **Address reuse:** Every new deposit address is checked on the network. If it was already used (lost or outdated state file), the sidecar skips past the used range. It cannot recognise an address that was handed out before the loss and never paid, so do not rely on this instead of a backup.
+
+## State File
+
+- Only one sidecar may use a state file; a `.lock` file next to it enforces this.
+- The whole file is rewritten on each change. That is fine for thousands of invoices; for more, use `--archive-after-days <n>` to move old closed invoices to `<state-file>.archive.jsonl`. **Archived addresses are no longer watched for late payments.**
+- Mode `0600` protects the file on Linux and macOS. Windows ignores it: put the file in a folder that only the service account can read.
+
+## Upgrading From 0.1.0
+
+- `createMerchantSidecar()` throws without `stateFile` unless `ephemeral: true` is passed, and the CLI needs `--state-file` or `--ephemeral`.
+- `sidecar.createInvoice()` now returns a promise.
+- Existing state files load unchanged.
 
 ## Ecosystem Links
 
