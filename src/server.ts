@@ -183,23 +183,39 @@ export async function createMerchantSidecar(
       "stateFile is required: without it a restart reuses deposit addresses and forgets payments. Pass ephemeral: true (--ephemeral) only for tests and demos."
     );
   }
-  const releaseLock = options.stateFile ? lockStateFile(options.stateFile) : () => {};
+  let instance: MerchantSidecarInstance | undefined;
+  let closing: Promise<void> | undefined;
+  const lock = options.stateFile
+    ? lockStateFile(options.stateFile, () => {
+        console.error(
+          "[nano-merchant-sidecar] Another process took over the state file; this sidecar stops."
+        );
+        void close().finally(() => options.onStateFileLost?.());
+      })
+    : undefined;
+  const close = (): Promise<void> => {
+    closing ??= (async () => {
+      try {
+        await instance?.close();
+      } finally {
+        lock?.release();
+      }
+    })();
+    return closing;
+  };
   try {
-    const instance = await startSidecar(options);
-    return {
-      ...instance,
-      close: async () => {
-        await instance.close();
-        releaseLock();
-      },
-    };
+    instance = await startSidecar(options, lock && (() => lock.assertHeld()));
+    return { ...instance, close };
   } catch (err) {
-    releaseLock();
+    lock?.release();
     throw err;
   }
 }
 
-async function startSidecar(options: MerchantSidecarOptions): Promise<MerchantSidecarInstance> {
+async function startSidecar(
+  options: MerchantSidecarOptions,
+  beforeWrite?: () => void
+): Promise<MerchantSidecarInstance> {
   if (!options.apiKey || options.apiKey.trim().length < 16) {
     throw new Error("apiKey must be at least 16 characters");
   }
@@ -236,6 +252,7 @@ async function startSidecar(options: MerchantSidecarOptions): Promise<MerchantSi
   const store = new InvoiceStore({
     stateFile: options.stateFile,
     seedFingerprint: wallet.seedFingerprint,
+    beforeWrite,
   });
   const webhooks = new WebhookDispatcher({
     webhookUrl: options.webhookUrl,
@@ -260,6 +277,8 @@ async function startSidecar(options: MerchantSidecarOptions): Promise<MerchantSi
     nowSeconds: getNow,
     rpcQuorum: options.rpcQuorum,
     archiveAfterDays: options.archiveAfterDays,
+    confirmPollMs: options.confirmPollMs,
+    epochSigners: options.epochSigners,
   });
 
   let baseUrl = `http://${urlHost}:${port}`;
@@ -653,7 +672,11 @@ async function startSidecar(options: MerchantSidecarOptions): Promise<MerchantSi
     createInvoice,
     close: async () => {
       await settler.close();
-      await webhooks.close();
+      try {
+        await webhooks.close();
+      } catch (err) {
+        console.error(`[nano-merchant-sidecar] Could not save state on closing: ${errorMessage(err)}`);
+      }
       server.closeIdleConnections?.();
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));

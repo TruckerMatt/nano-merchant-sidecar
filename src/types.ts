@@ -95,7 +95,9 @@ export type WebhookEventType =
   | "invoice.paid"
   | "invoice.swept"
   | "invoice.expired"
-  | "invoice.late_payment";
+  | "invoice.late_payment"
+  /** Money for an invoice that was closed or fully paid already; its status stays the same. */
+  | "invoice.extra_payment";
 
 export interface WebhookDeliveryRecord {
   id: string;
@@ -149,6 +151,15 @@ export interface MerchantSidecarOptions {
   rpcQuorum?: number;
   /** Move closed invoices older than this many days to `<stateFile>.archive.jsonl` (default: off). */
   archiveAfterDays?: number;
+  /** Pause between looks for the confirmation of a block just sent (default: 500 ms). */
+  confirmPollMs?: number;
+  /** Epoch link -> public key of its signer. Only needed for networks other than the live one. */
+  epochSigners?: Readonly<Record<string, string>>;
+  /**
+   * Called when another process took over the state file, e.g. after this host was suspended.
+   * The sidecar stops itself first, so nothing is signed or saved any more.
+   */
+  onStateFileLost?: () => void;
   /** Reconciliation poll interval in ms (default: 5000; 0 disables auto polling). */
   pollIntervalMs?: number;
   /** Fall back to local dev PoW (0xfff0000000000000) if work_generate RPC fails. */

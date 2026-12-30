@@ -184,6 +184,7 @@ async function main() {
     host,
     publicUrl,
     corsOrigin,
+    onStateFileLost: () => process.exit(1),
   });
 
   console.log(`[nano-merchant-sidecar] Listening on ${sidecar.url}`);

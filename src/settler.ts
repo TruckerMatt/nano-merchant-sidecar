@@ -9,19 +9,13 @@ import {
   type HdMerchantWallet,
   type SignedStateBlock,
 } from "./hd-wallet";
-import { tools } from "./nano-web";
 import {
   addressKey,
-  isDefiniteRejection,
-  LegacyBlockError,
-  verifyStateBlockInfo,
   ZERO_HASH,
-  type BroadcastOutcome,
   type VerifiedStateBlock,
 } from "./state-block";
 import type { InvoiceStore } from "./store";
 import {
-  HEX_64_RE,
   isValidNanoAddress,
   normalizeNanoAddress,
   rawToXno,
@@ -29,6 +23,7 @@ import {
   type InvoiceRecord,
   type PendingBlockRecord,
 } from "./types";
+import { distinctUrls, VerifiedRpc, type RpcReply } from "./verified-rpc";
 import type { WebhookDispatcher } from "./webhooks";
 
 const RECONCILE_CONCURRENCY = 4;
@@ -48,8 +43,6 @@ function closedCheckInterval(ageSeconds: number): number {
   return DAY;
 }
 
-type RpcReply = Record<string, unknown>;
-
 interface AccountState {
   opened: boolean;
   frontier: string;
@@ -62,7 +55,8 @@ interface AccountState {
 interface Payment {
   hash: string;
   amountRaw: bigint;
-  receivedAt: number;
+  /** Enough nodes list it as not yet pocketed. */
+  receivable: boolean;
 }
 
 /** No RPC node could say whether a deposit address is unused. */
@@ -85,13 +79,17 @@ export interface InvoiceSettlerOptions {
   rpcQuorum?: number;
   /** Archive closed invoices older than this many days (default: off). */
   archiveAfterDays?: number;
+  /** Pause between looks for the confirmation of a block just sent (default: 500 ms). */
+  confirmPollMs?: number;
+  /** Epoch link -> public key of its signer. Only needed for networks other than the live one. */
+  epochSigners?: Readonly<Record<string, string>>;
 }
 
 export class InvoiceSettler {
   private readonly wallet: HdMerchantWallet;
   private readonly store: InvoiceStore;
   private readonly webhooks: WebhookDispatcher;
-  private readonly rpcUrls: string[];
+  private readonly rpc: VerifiedRpc;
   private readonly workUrls: string[];
   private readonly wsUrl?: string;
   private readonly sweepTo?: string;
@@ -103,10 +101,13 @@ export class InvoiceSettler {
 
   private readonly invoiceLocks = new Map<string, Promise<unknown>>();
   private readonly activeControllers = new Set<AbortController>();
-  private readonly rpcQuorum: number;
   private readonly archiveAfterDays: number;
-  private readonly verifiedPayments = new Map<string, Payment>();
+  /** Amounts by recipient and hash: a payment to one invoice is none to another. */
+  private readonly verifiedPayments = new Map<string, bigint>();
   private readonly lastClosedCheck = new Map<string, number>();
+  /** Closed invoices whose address a quorum showed to be settled since this process started. */
+  private readonly provenSettled = new Set<string>();
+  private readonly reportedPayments = new Set<string>();
   private readonly trackedAddresses = new Set<string>();
   private readonly queuedByWs = new Set<string>();
   private reconcilePass: Promise<void> | null = null;
@@ -121,31 +122,19 @@ export class InvoiceSettler {
     this.wallet = options.wallet;
     this.store = options.store;
     this.webhooks = options.webhooks;
-    this.rpcUrls = [
-      ...new Set(
-        options.rpcUrl
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      ),
-    ];
-    if (this.rpcUrls.length === 0) {
-      throw new Error("At least one Nano RPC URL is required");
-    }
-    const quorum = options.rpcQuorum ?? Math.min(2, this.rpcUrls.length);
-    if (!Number.isInteger(quorum) || quorum < 1 || quorum > this.rpcUrls.length) {
-      throw new Error("rpcQuorum must be between 1 and the number of distinct RPC URLs");
-    }
-    this.rpcQuorum = quorum;
+    this.rpc = new VerifiedRpc({
+      urls: options.rpcUrl,
+      quorum: options.rpcQuorum,
+      call: (url, body) => this.callRpc(url, body),
+      confirmPollMs: options.confirmPollMs,
+      epochSigners: options.epochSigners,
+    });
     const archiveDays = options.archiveAfterDays ?? 0;
     if (!Number.isFinite(archiveDays) || archiveDays < 0) {
       throw new Error("archiveAfterDays must be >= 0");
     }
     this.archiveAfterDays = archiveDays;
-    this.workUrls = (options.workUrl ?? options.rpcUrl)
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    this.workUrls = distinctUrls(options.workUrl ?? options.rpcUrl);
     if (options.wsUrl) {
       const parsed = new URL(options.wsUrl);
       if (parsed.protocol !== "wss:" && parsed.protocol !== "ws:") {
@@ -386,14 +375,6 @@ export class InvoiceSettler {
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
-  private async fetchVerifiedBlock(url: string, hash: string): Promise<VerifiedStateBlock> {
-    return verifyStateBlockInfo(await this.fetchBlockInfo(url, hash), hash);
-  }
-
-  private fetchBlockInfo(url: string, hash: string): Promise<RpcReply> {
-    return this.callRpc(url, { action: "block_info", json_block: "true", hash });
-  }
-
   private async getWork(rootHex: string, kind: "receive" | "sweep"): Promise<string> {
     const threshold = this.devPow
       ? DEV_POW_THRESHOLD
@@ -419,204 +400,72 @@ export class InvoiceSettler {
   }
 
   /**
-   * Account state proven by the frontier block itself: the block's hash is recomputed here and
-   * only its own balance and representative are used, never the ones in account_info.
+   * Account state from the last block that a quorum of nodes confirms. The block's hash and
+   * signature are checked here and only its own balance and representative are used. Nothing
+   * else may set a balance: one node can invent a block, or accept a block of ours that the
+   * network refuses.
    */
-  private fetchAccountState(
-    address: string,
-    publicKey: string,
-    knownOpened: boolean
-  ): Promise<AccountState> {
-    return this.firstValid(this.rpcUrls, async (url) => {
-      const info = await this.callRpc(url, { action: "account_info", account: address });
-      if (typeof info.error === "string") {
-        if (/account not found/i.test(info.error) && !knownOpened) {
-          return {
-            opened: false,
-            frontier: ZERO_HASH,
-            balanceRaw: 0n,
-            representative: address,
-          };
-        }
-        throw new Error(`account_info failed: ${info.error}`);
-      }
-      if (typeof info.frontier !== "string" || !HEX_64_RE.test(info.frontier)) {
-        throw new Error("account_info returned no valid frontier");
-      }
-      const block = await this.fetchVerifiedBlock(url, info.frontier);
-      if (block.accountKey !== publicKey) {
-        throw new Error("account_info returned the frontier of another account");
-      }
-      return {
-        opened: true,
-        frontier: block.hash,
-        balanceRaw: block.balanceRaw,
-        representative: block.representative,
-        block,
-      };
-    });
-  }
-
-  /** True when the block carries our own signature, so it cannot have been invented by a node. */
-  private isSignedBy(publicKey: string, block: VerifiedStateBlock): boolean {
-    if (!block.signature) return false;
-    try {
-      return tools.verifyBlock(publicKey, {
-        account: block.account,
-        previous: block.previous,
-        representative: block.representative,
-        balance: block.balanceRaw.toString(),
-        link: block.link,
-        signature: block.signature,
-      } as Parameters<typeof tools.verifyBlock>[1]);
-    } catch {
-      return false;
+  private async fetchAccountState(address: string): Promise<AccountState> {
+    const block = await this.rpc.getFrontier(address);
+    if (!block) {
+      return { opened: false, frontier: ZERO_HASH, balanceRaw: 0n, representative: address };
     }
-  }
-
-  private async readReceivables(url: string, address: string, count: number): Promise<string[]> {
-    const data = await this.callRpc(url, {
-      action: "receivable",
-      account: address,
-      count,
-      source: "true",
-      include_only_confirmed: "true",
-    });
-    if (typeof data.error === "string") {
-      // Some nodes answer this for an address that has never been used.
-      if (/account not found/i.test(data.error)) return [];
-      throw new Error(`receivable failed: ${data.error}`);
-    }
-    if (data.blocks === "") return [];
-    if (!data.blocks || typeof data.blocks !== "object") {
-      throw new Error("receivable returned no block list");
-    }
-    const hashes = Array.isArray(data.blocks) ? data.blocks : Object.keys(data.blocks);
-    if (!hashes.every((h) => typeof h === "string" && HEX_64_RE.test(h))) {
-      throw new Error("receivable returned a malformed block list");
-    }
-    return (hashes as string[]).map((h) => h.toUpperCase());
+    return {
+      opened: true,
+      frontier: block.hash,
+      balanceRaw: block.balanceRaw,
+      // An account opened by an epoch block has no representative yet.
+      representative: addressKey(block.representative) === ZERO_HASH ? address : block.representative,
+      block,
+    };
   }
 
   /**
-   * Confirms one incoming payment on `rpcQuorum` nodes. The recipient and amount come from
-   * hash-verified blocks. Returns "invalid" for something that can never be a payment to us
-   * and null while too few nodes confirm it.
+   * Called when a quorum says that the account was never opened although blocks of ours are
+   * recorded: a node must have claimed falsely to have accepted them. They are forgotten once
+   * a quorum does not know them either, so that the money can be pocketed after all. That is
+   * safe even if one turned up later: every one of them descends from the account's first
+   * block, only one first block can ever be confirmed, and a payment can be received once.
    */
-  private async verifyPayment(
-    hash: string,
-    publicKey: string
-  ): Promise<Payment | "invalid" | null> {
-    const cached = this.verifiedPayments.get(hash);
-    if (cached) return cached;
-    let receivedAt = this.nowSeconds();
-    let amountRaw: bigint | undefined;
-    let confirmations = 0;
-    let legacyClaims = 0;
-    const legacyVotes = new Map<string, number>();
-
-    for (const url of this.rpcUrls) {
-      if (this.closed) return null;
-      try {
-        const info = await this.fetchBlockInfo(url, hash);
-        const block = verifyStateBlockInfo(info, hash);
-        if (block.link !== publicKey || block.previous === ZERO_HASH) return "invalid";
-        if (info.confirmed !== true && info.confirmed !== "true") continue;
-        confirmations++;
-        const seen = Number(info.local_timestamp);
-        if (Number.isSafeInteger(seen) && seen > 0) receivedAt = Math.min(receivedAt, seen);
-        if (amountRaw === undefined) {
-          try {
-            const prev = await this.fetchVerifiedBlock(url, block.previous);
-            if (prev.accountKey !== block.accountKey || prev.balanceRaw <= block.balanceRaw) {
-              return "invalid";
-            }
-            amountRaw = prev.balanceRaw - block.balanceRaw;
-          } catch (err) {
-            if (!(err instanceof LegacyBlockError)) throw err;
-            // The sender's previous block predates state blocks, so the amount cannot be
-            // derived and the nodes must agree on it. A wrong amount cannot lose funds: our
-            // receive block never lowers the balance, and the network refuses any amount but
-            // the real one.
-            if (
-              info.subtype === "send" &&
-              typeof info.amount === "string" &&
-              /^[1-9]\d*$/.test(info.amount)
-            ) {
-              legacyVotes.set(info.amount, (legacyVotes.get(info.amount) ?? 0) + 1);
-            }
-          }
-        }
-        if (confirmations >= this.rpcQuorum && amountRaw !== undefined) break;
-      } catch (err) {
-        // A pre-2018 send block cannot be verified. Give up on it only if every node says so.
-        if (err instanceof LegacyBlockError) legacyClaims++;
+  private async forgetFalseBlocks(invoice: InvoiceRecord): Promise<void> {
+    const hashes = new Set([
+      ...invoice.receiveHashes,
+      ...Object.values(invoice.pocketedByTx ?? {}),
+      ...(invoice.sweepHashes ?? []),
+      ...(invoice.sweepHash ? [invoice.sweepHash] : []),
+    ]);
+    if (hashes.size === 0) return;
+    for (const hash of hashes) {
+      const seen = await this.rpc.holders(hash);
+      if (seen.missing < this.rpc.quorum) {
+        throw new Error(
+          `${invoice.depositAddress} is reported as unused although ${hash} is recorded for it`
+        );
       }
     }
-    if (legacyClaims === this.rpcUrls.length) return "invalid";
-    if (amountRaw === undefined) {
-      const agreed = [...legacyVotes].find(([, votes]) => votes >= this.rpcQuorum);
-      if (agreed) amountRaw = BigInt(agreed[0]);
-    }
-    if (amountRaw === undefined || confirmations < this.rpcQuorum) return null;
-    const payment: Payment = { hash, amountRaw, receivedAt };
-    this.verifiedPayments.set(hash, payment);
-    return payment;
+    this.store.commit(invoice, () => {
+      if (this.needsLegacyBase(invoice)) invoice.legacyReceivedBaseRaw = invoice.receivedRaw;
+      invoice.receiveHashes = [];
+      delete invoice.pocketedByTx;
+      delete invoice.sweepHash;
+      delete invoice.sweepHashes;
+      delete invoice.sweptAt;
+      if (invoice.status === "swept") invoice.status = "paid";
+      invoice.needsSettlement = true;
+    });
+    this.logError(
+      `settling ${invoice.id}`,
+      "blocks recorded earlier never reached the network and will be made again"
+    );
   }
 
-  /** Looks for a block by hash. False means every node answered that it does not know it. */
-  private async blockExists(hash: string): Promise<boolean | "unknown"> {
-    let missing = 0;
-    for (const url of this.rpcUrls) {
-      try {
-        const info = await this.fetchBlockInfo(url, hash);
-        if (typeof info.error === "string") {
-          if (/block not found/i.test(info.error)) missing++;
-          continue;
-        }
-        verifyStateBlockInfo(info, hash);
-        return true;
-      } catch {
-        // Try the next node
-      }
-    }
-    return missing === this.rpcUrls.length ? false : "unknown";
-  }
-
-  /**
-   * Broadcasts a block whose hash is already saved. Only a refusal by every node counts as
-   * rejected; a lost reply or "Old block" is looked up by our own hash first.
-   */
-  private async broadcast(pending: PendingBlockRecord): Promise<{
-    outcome: BroadcastOutcome;
-    error: string;
-  }> {
-    let refusals = 0;
-    let accepted = false;
-    let error = "no RPC node answered";
-    // Every node gets the same block, so one node cannot silently keep it to itself.
-    for (const url of this.rpcUrls) {
-      try {
-        const reply = await this.callRpc(url, {
-          action: "process",
-          json_block: "true",
-          subtype: pending.kind === "sweep" ? "send" : "receive",
-          block: pending.block,
-        });
-        if (typeof reply.hash === "string" && reply.hash.toUpperCase() === pending.hash) {
-          accepted = true;
-          continue;
-        }
-        error = typeof reply.error === "string" ? reply.error : "unexpected process reply";
-        if (typeof reply.error === "string" && isDefiniteRejection(reply.error)) refusals++;
-      } catch (err) {
-        error = err instanceof Error ? err.message : String(err);
-      }
-    }
-    if (accepted || (await this.blockExists(pending.hash)) === true) {
-      return { outcome: "accepted", error: "" };
-    }
-    return { outcome: refusals === this.rpcUrls.length ? "rejected" : "unknown", error };
+  private async verifyPayment(hash: string, publicKey: string): Promise<bigint | "invalid" | null> {
+    const key = `${publicKey}:${hash}`;
+    const cached = this.verifiedPayments.get(key);
+    if (cached !== undefined) return cached;
+    const amount = await this.rpc.verifyPayment(hash, publicKey);
+    if (typeof amount === "bigint") this.verifiedPayments.set(key, amount);
+    return amount;
   }
 
   /** Records the effect of a block the network accepted, together with its webhook event. */
@@ -637,33 +486,61 @@ export class InvoiceSettler {
 
   private recordSweep(invoice: InvoiceRecord, hash: string): void {
     invoice.sweepHash = hash;
-    const sweepHashes = (invoice.sweepHashes ??= []);
-    if (!sweepHashes.includes(hash)) sweepHashes.push(hash);
-    invoice.sweptAt = this.nowSeconds();
     if (invoice.status === "paid") invoice.status = "swept";
+    const sweepHashes = (invoice.sweepHashes ??= []);
+    if (sweepHashes.includes(hash)) return;
+    sweepHashes.push(hash);
+    invoice.sweptAt = this.nowSeconds();
     this.webhooks.enqueue("invoice.swept", invoice);
   }
 
   /**
    * Finishes the saved block: one just signed (`isNew`), or one left over from a lost reply or
-   * a crash. Throws while its fate is unknown, and never replaces it with a different block.
+   * a crash. Success is recorded only once a quorum confirms the block. Throws while its fate
+   * is unknown; until then only this exact block is sent again.
+   *
+   * A block is dropped, so that another one may be signed, in two cases:
+   *  - another block follows `pending.previous` in the chain that a quorum confirms, or
+   *  - it was refused (see VerifiedRpc.broadcast).
+   * Signing again cannot pay twice, even if the dropped block should turn up later:
+   *  - A new block on the same previous block excludes the old one, because the network confirms
+   *    only one successor of a block. On a later previous block, the old one is shut out already.
+   *    If the old one is confirmed first, the new one is refused and the next pass starts from
+   *    the chain that contains the old one.
+   *  - A receive names its payment, and the network lets a payment be received only once.
+   *  - A sweep moves what the account holds, always to our own cold address.
    */
   private async resolvePendingBlock(invoice: InvoiceRecord, isNew = false): Promise<void> {
     const pending = invoice.pendingBlock;
     if (!pending) return;
-    let outcome: BroadcastOutcome = "accepted";
-    let error = "";
-    if (isNew || (await this.blockExists(pending.hash)) !== true) {
-      ({ outcome, error } = await this.broadcast(pending));
+    if (!isNew) {
+      if ((await this.rpc.holders(pending.hash)).confirmed >= this.rpc.quorum) {
+        this.applyPendingBlock(invoice);
+        return;
+      }
+      const place = await this.rpc
+        .placeInChain(invoice.depositAddress, pending.hash, pending.block.previous.toUpperCase())
+        .catch(() => "open" as const);
+      if (place === "included") {
+        this.applyPendingBlock(invoice);
+        return;
+      }
+      if (place === "shut out") {
+        this.dropPendingBlock(invoice);
+        return;
+      }
     }
+    const { outcome, error } = await this.rpc.broadcast(
+      pending.block as SignedStateBlock,
+      pending.hash,
+      pending.kind === "sweep" ? "send" : "receive"
+    );
     if (outcome === "accepted") {
       this.applyPendingBlock(invoice);
       return;
     }
     if (outcome === "rejected") {
-      this.store.commit(invoice, () => {
-        delete invoice.pendingBlock;
-      });
+      this.dropPendingBlock(invoice);
       throw new Error(`${pending.kind} block for ${invoice.id} was rejected: ${error}`);
     }
     throw new Error(
@@ -671,7 +548,18 @@ export class InvoiceSettler {
     );
   }
 
-  /** Saves the signed block and its hash first, then broadcasts it. */
+  private dropPendingBlock(invoice: InvoiceRecord): void {
+    this.store.commit(invoice, () => {
+      delete invoice.pendingBlock;
+    });
+  }
+
+  /**
+   * Saves the signed block and its hash first, then broadcasts it. Refuses a block that is
+   * recorded and confirmed already: nodes that lag behind returned an outdated last block. (No
+   * other invoice can have the same block, because the hash covers the account and every invoice
+   * has its own.)
+   */
   private async submit(
     invoice: InvoiceRecord,
     kind: "receive" | "sweep",
@@ -680,6 +568,12 @@ export class InvoiceSettler {
   ): Promise<string> {
     const hash = computeStateBlockHash(block);
     if (!hash) throw new Error("Could not hash the signed block");
+    if (
+      (invoice.receiveHashes.includes(hash) || invoice.sweepHashes?.includes(hash)) &&
+      (await this.rpc.holders(hash)).confirmed >= this.rpc.quorum
+    ) {
+      throw new Error(`${kind} block ${hash} for ${invoice.id} exists already; the RPC nodes lag behind`);
+    }
     this.store.commit(invoice, () => {
       invoice.pendingBlock = { kind, hash, block, ...(source ? { source } : {}) };
       invoice.needsSettlement = true;
@@ -688,39 +582,22 @@ export class InvoiceSettler {
     return hash;
   }
 
-  /** Checks one address on up to `rpcQuorum` nodes: any sign of use means it must not be reused. */
-  private async isAddressUsed(address: string): Promise<boolean> {
-    let answers = 0;
-    let lastError = "no RPC node answered";
-    for (const url of this.rpcUrls) {
-      if (answers >= this.rpcQuorum) break;
-      try {
-        const info = await this.callRpc(url, { action: "account_info", account: address });
-        if (typeof info.error !== "string") {
-          if (typeof info.frontier === "string") return true;
-          throw new Error("malformed account_info reply");
-        }
-        if (!/account not found/i.test(info.error)) throw new Error(info.error);
-        if ((await this.readReceivables(url, address, 1)).length > 0) return true;
-        answers++;
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-      }
-    }
-    if (answers === 0) {
-      throw new AddressCheckError(`Cannot check that the deposit address is unused: ${lastError}`);
-    }
-    return false;
-  }
-
   /**
    * First account index that is safe to hand out. If the next one was already used, the state
    * file was lost or restored from an old backup: skip past the used range plus a margin.
    */
   public async findUnusedAccountIndex(): Promise<number> {
     const start = this.store.peekNextAccountIndex();
-    const used = (index: number) =>
-      this.isAddressUsed(this.wallet.deriveDepositAddress(index).address);
+    const used = async (index: number) => {
+      const { address, publicKey } = this.wallet.deriveDepositAddress(index);
+      try {
+        return await this.rpc.isAddressUsed(address, publicKey);
+      } catch (err) {
+        throw new AddressCheckError(
+          `Cannot check that the deposit address is unused: ${err instanceof Error ? err.message : err}`
+        );
+      }
+    };
     if (!(await used(start))) return start;
     for (let from = start + 1; from < start + MAX_RECOVERY_SCAN; from += RECOVERY_GAP) {
       const batch = await Promise.all(
@@ -766,6 +643,7 @@ export class InvoiceSettler {
       for (let inv = queue.shift(); inv && !this.closed; inv = queue.shift()) {
         try {
           await this.recheckInvoice(inv.id);
+          if (this.isClosed(inv)) this.provenSettled.add(inv.id);
         } catch (err) {
           this.logError(`recheck of ${inv.id}`, err);
         }
@@ -787,6 +665,7 @@ export class InvoiceSettler {
       .filter(
         (i) =>
           this.isClosed(i) &&
+          this.provenSettled.has(i.id) &&
           !undelivered.has(i.id) &&
           !this.invoiceLocks.has(i.id) &&
           this.closedAge(i) > this.archiveAfterDays * DAY
@@ -794,7 +673,10 @@ export class InvoiceSettler {
       .map((i) => i.id);
     if (ids.length === 0) return;
     this.store.archive(ids);
-    for (const id of ids) this.lastClosedCheck.delete(id);
+    for (const id of ids) {
+      this.lastClosedCheck.delete(id);
+      this.provenSettled.delete(id);
+    }
   }
 
   public recheckInvoice(invoiceId: string): Promise<InvoiceRecord | undefined> {
@@ -820,52 +702,95 @@ export class InvoiceSettler {
       settleError = err;
     }
 
-    const listed = await this.firstValid(this.rpcUrls, (url) =>
-      this.readReceivables(url, invoice.depositAddress, 50)
+    const open = invoice.status === "pending" || invoice.status === "partial";
+    const listed = await this.rpc.listReceivable(
+      invoice.depositAddress,
+      50,
+      // Before an invoice expires, every node gets the chance to show a payment.
+      open && this.nowSeconds() >= invoice.expiresAt
     );
     let state: AccountState | undefined;
     try {
-      state = await this.fetchAccountState(
-        invoice.depositAddress,
-        publicKey,
-        invoice.receiveHashes.length > 0
-      );
+      const found = await this.fetchAccountState(invoice.depositAddress);
+      if (!found.opened) await this.forgetFalseBlocks(invoice);
+      state = found;
     } catch (err) {
       settleError ??= err;
     }
 
+    // Totals from before payments were tracked one by one may contain any payment.
+    const hasOldTotal = invoice.legacyReceivedBaseRaw !== undefined || this.needsLegacyBase(invoice);
     const payments: Payment[] = [];
     let unconfirmed = 0;
-    for (const hash of listed) {
+    for (const [hash, votes] of listed) {
+      const receivable = votes >= this.rpc.quorum;
+      // Counted before and not listed by enough nodes: it may have been pocketed long ago, also
+      // by a version that did not record that. One node's list is no reason to do it again.
+      if (!receivable && (invoice.receivedByTx?.[hash] || hasOldTotal)) continue;
       const receiveHash = invoice.pocketedByTx?.[hash];
       if (receiveHash) {
-        // Already pocketed: the node's list is stale, unless our receive block was dropped.
-        if ((await this.blockExists(receiveHash)) !== false) continue;
+        if (!receivable) continue;
+        // A quorum lists it although we pocketed it: their lists are stale, or our receive
+        // block never reached the network.
+        const seen = await this.rpc.holders(receiveHash);
+        if (seen.missing < this.rpc.quorum) continue;
         this.store.commit(invoice, () => {
           delete invoice.pocketedByTx![hash];
+          invoice.receiveHashes = invoice.receiveHashes.filter((h) => h !== receiveHash);
           invoice.needsSettlement = true;
         });
       }
-      const payment = await this.verifyPayment(hash, publicKey);
-      if (payment === null) unconfirmed++;
-      else if (payment !== "invalid") payments.push(payment);
+      const amountRaw = await this.verifyPayment(hash, publicKey);
+      if (amountRaw === null) {
+        unconfirmed++;
+        if (!this.reportedPayments.has(hash)) {
+          if (this.reportedPayments.size >= 1000) this.reportedPayments.clear();
+          this.reportedPayments.add(hash);
+          this.logError(
+            `counting payment ${hash} for ${invoice.id}`,
+            `listed by ${votes} node(s), but fewer than the ${this.rpc.quorum} needed confirm it so far`
+          );
+        }
+      } else if (amountRaw !== "invalid") {
+        payments.push({ hash, amountRaw, receivable });
+      }
     }
+    const seenAt = new Map<string, number>();
+    const now = this.nowSeconds();
+    await Promise.all(
+      payments.map(async ({ hash }) => {
+        if (invoice.receivedAtByTx?.[hash] !== undefined) return;
+        // Noticed before the invoice expired, so it is on time whatever the nodes say.
+        const at = now < invoice.expiresAt ? now : ((await this.rpc.seenAt(hash)) ?? now);
+        seenAt.set(hash, Math.min(at, now));
+      })
+    );
     if (this.closed) return invoice;
 
-    this.recordPayments(invoice, payments, unconfirmed, state, publicKey);
+    this.recordPayments(invoice, payments, seenAt, unconfirmed, state);
 
     if (settleError !== undefined) throw settleError;
     if (state) await this.pocketAndSweepLocked(invoice, payments, state, publicKey, forceSweep);
     return invoice;
   }
 
+  /** Swept before per-payment tracking existed, so its total cannot be split into payments. */
+  private needsLegacyBase(invoice: InvoiceRecord): boolean {
+    return (
+      Boolean(invoice.sweepHash) &&
+      invoice.legacyReceivedBaseRaw === undefined &&
+      Object.keys(invoice.receivedByTx ?? {}).length === 0 &&
+      BigInt(invoice.receivedRaw) > 0n
+    );
+  }
+
   /** Updates totals and status and queues the matching webhook events, all in one save. */
   private recordPayments(
     invoice: InvoiceRecord,
     payments: Payment[],
+    firstSeen: Map<string, number>,
     unconfirmed: number,
-    state: AccountState | undefined,
-    publicKey: string
+    state: AccountState | undefined
   ): void {
     const now = this.nowSeconds();
     const sumTracked = () => {
@@ -877,11 +802,7 @@ export class InvoiceSettler {
     };
     const prevReceived = BigInt(invoice.receivedRaw);
     // Swept before per-payment tracking existed: keep the old total as a fixed base, once.
-    const needsLegacyBase =
-      Boolean(invoice.sweepHash) &&
-      invoice.legacyReceivedBaseRaw === undefined &&
-      Object.keys(invoice.receivedByTx ?? {}).length === 0 &&
-      prevReceived > 0n;
+    const needsLegacyBase = this.needsLegacyBase(invoice);
     // A sweep from an older version whose reply was lost: the account's last block proves it.
     const lostSweep =
       invoice.status === "paid" &&
@@ -889,21 +810,26 @@ export class InvoiceSettler {
       this.sweepTo !== undefined &&
       state?.block !== undefined &&
       state.balanceRaw === 0n &&
-      state.block.link === addressKey(this.sweepTo) &&
-      this.isSignedBy(publicKey, state.block)
+      state.block.link === addressKey(this.sweepTo)
         ? state.block.hash
         : undefined;
 
+    // Listed again by a quorum, but part of a total from before payments were tracked: that one
+    // still has to be pocketed and must not be counted a second time.
+    const inOldTotal = (hash: string) =>
+      (needsLegacyBase || invoice.legacyReceivedBaseRaw !== undefined) &&
+      invoice.receivedByTx?.[hash] === undefined &&
+      invoice.txHashes.includes(hash);
+
     const changesPayments = payments.some(
       (p) =>
-        invoice.receivedByTx?.[p.hash] !== p.amountRaw.toString() ||
+        (invoice.receivedByTx?.[p.hash] !== p.amountRaw.toString() && !inOldTotal(p.hash)) ||
         !invoice.txHashes.includes(p.hash) ||
         !invoice.needsSettlement
     );
     // Funds that reached the account without being listed first (pocketed by another wallet that
-    // shares the seed). They count only when the account's last block carries our signature.
-    const ownBalance =
-      state?.block && this.isSignedBy(publicKey, state.block) ? state.balanceRaw : 0n;
+    // shares the seed). A quorum confirms the block this comes from, see fetchAccountState.
+    const ownBalance = state?.balanceRaw ?? 0n;
     const mayExpire =
       state !== undefined &&
       (unconfirmed === 0 || now >= invoice.expiresAt + EXPIRY_HOLD_SECONDS);
@@ -924,9 +850,9 @@ export class InvoiceSettler {
       const byTx = (invoice.receivedByTx ??= {});
       const seenAt = (invoice.receivedAtByTx ??= {});
       for (const p of payments) {
+        if (!inOldTotal(p.hash)) byTx[p.hash] = p.amountRaw.toString();
         if (!invoice.txHashes.includes(p.hash)) invoice.txHashes.push(p.hash);
-        byTx[p.hash] = p.amountRaw.toString();
-        seenAt[p.hash] ??= p.receivedAt;
+        seenAt[p.hash] ??= firstSeen.get(p.hash) ?? now;
         invoice.needsSettlement = true;
       }
       // Payments are counted once per block hash. Balance and pending are never added up, so a
@@ -954,6 +880,8 @@ export class InvoiceSettler {
             invoice.latePayment = true;
             invoice.paidAt ??= now;
             this.webhooks.enqueue("invoice.late_payment", invoice);
+          } else if (total > prevReceived) {
+            this.webhooks.enqueue("invoice.extra_payment", invoice);
           }
         } else if (open && onTime < required && now >= invoice.expiresAt) {
           invoice.status = "expired";
@@ -965,6 +893,8 @@ export class InvoiceSettler {
           invoice.status = "paid";
           invoice.paidAt = now;
           this.webhooks.enqueue("invoice.paid", invoice);
+        } else if (total > prevReceived) {
+          this.webhooks.enqueue("invoice.extra_payment", invoice);
         }
       } else if (open && now >= invoice.expiresAt && mayExpire) {
         invoice.status = "expired";
@@ -972,6 +902,8 @@ export class InvoiceSettler {
       } else if (open && total > prevReceived) {
         invoice.status = "partial";
         this.webhooks.enqueue("invoice.partial", invoice);
+      } else if (total > prevReceived) {
+        this.webhooks.enqueue("invoice.extra_payment", invoice);
       }
       if (lostSweep) this.recordSweep(invoice, lostSweep);
     });
@@ -1000,6 +932,7 @@ export class InvoiceSettler {
 
     for (const payment of payments) {
       if (this.closed) return;
+      if (!payment.receivable) continue;
       const work = await this.getWork(state.opened ? state.frontier : publicKey, "receive");
       const signed = this.wallet.signReceive(invoice.accountIndex, {
         walletBalanceRaw: state.balanceRaw.toString(),

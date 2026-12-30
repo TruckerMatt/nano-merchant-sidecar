@@ -41,6 +41,7 @@ const VALID_EVENTS = new Set<WebhookEventType>([
   "invoice.swept",
   "invoice.expired",
   "invoice.late_payment",
+  "invoice.extra_payment",
 ]);
 
 function isHex64Array(v: unknown): v is string[] {
@@ -93,13 +94,16 @@ function fsyncDirectory(dir: string): void {
 export class InvoiceStore {
   private readonly stateFile?: string;
   private readonly seedFingerprint: string;
+  private readonly beforeWrite?: () => void;
   private nextAccountIndex = 0;
   private readonly invoices = new Map<string, InvoiceRecord>();
   private readonly byAddress = new Map<string, string>();
   private deliveries: WebhookDeliveryRecord[] = [];
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(options: { stateFile?: string; seedFingerprint: string }) {
+  /** `beforeWrite` runs before every write and may throw to prevent it. */
+  constructor(options: { stateFile?: string; seedFingerprint: string; beforeWrite?: () => void }) {
+    this.beforeWrite = options.beforeWrite;
     this.stateFile = options.stateFile;
     this.seedFingerprint = options.seedFingerprint;
     this.load();
@@ -339,6 +343,7 @@ export class InvoiceStore {
     }
     this.trimDeliveries();
     if (!this.stateFile) return;
+    this.beforeWrite?.();
     mkdirSync(dirname(this.stateFile), { recursive: true });
     const payload: SerializedSidecarState = {
       version: 1,
@@ -440,6 +445,7 @@ export class InvoiceStore {
   public archive(ids: string[]): void {
     const records = ids.map((id) => this.invoices.get(id)).filter((i) => i !== undefined);
     if (!this.stateFile || records.length === 0) return;
+    this.beforeWrite?.();
     appendFileSync(
       `${this.stateFile}.archive.jsonl`,
       records.map((r) => `${JSON.stringify(r)}\n`).join(""),
