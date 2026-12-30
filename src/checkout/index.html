@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pay with Nano (XNO)</title>
+    <link rel="stylesheet" href="/checkout-assets/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <div class="card">
+        <div class="head">
+          <div class="brand">
+            <span class="dot" aria-hidden="true"></span>
+            <h1>Pay with Nano</h1>
+          </div>
+          <span id="status-badge" class="badge badge-pending">Pending</span>
+        </div>
+
+        <p id="order-label" class="order-label" hidden></p>
+
+        <div class="amount-box">
+          <div class="amount-main" id="amount-display">— XNO</div>
+          <div class="amount-sub" id="amount-sub"></div>
+        </div>
+
+        <div id="pay-section">
+          <div class="qr-wrap">
+            <img id="qr-img" width="200" height="200" alt="Nano invoice QR code" />
+          </div>
+
+          <div class="addr-box" id="deposit-address">—</div>
+
+          <div class="btn-grid">
+            <button id="copy-addr-btn" type="button" class="btn">Copy Address</button>
+            <button id="copy-amt-btn" type="button" class="btn">Copy Amount</button>
+          </div>
+
+          <a id="wallet-link" href="#" class="btn btn-primary full">Open in Nano Wallet</a>
+          <a
+            id="webnano-link"
+            href="#"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn btn-emerald full"
+          >
+            Pay with WebNano Web
+          </a>
+
+          <p class="timer" id="timer-text">Expires in —</p>
+        </div>
+
+        <div id="done-section" class="done-box" hidden>
+          <div class="done-icon" id="done-icon">✓</div>
+          <h2 id="done-title">Payment Received</h2>
+          <p id="done-desc"></p>
+        </div>
+
+        <p class="error" id="error-text" hidden></p>
+        <p class="footer">Feeless · Instant · Non-custodial HD Invoice</p>
+      </div>
+    </main>
+    <script type="module" src="/checkout-assets/app.js"></script>
+  </body>
+</html>
