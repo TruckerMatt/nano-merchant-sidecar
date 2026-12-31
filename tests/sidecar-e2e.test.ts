@@ -1,12 +1,10 @@
 import http from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
-import { computeStateBlockHash } from "../src/blake2b";
-import type { SignedStateBlock } from "../src/hd-wallet";
-import { tools } from "../src/nano-web";
 import { createMerchantSidecar, type MerchantSidecarInstance } from "../src/server";
 import { xnoToRaw } from "../src/types";
 import { verifyWebhookSignature } from "../src/webhooks";
+import { MockNode } from "./mock-node";
 
 const MERCHANT_SEED = "0000000000000000000000000000000000000000000000000000000000000077";
 const COLD_ADDRESS =
@@ -27,19 +25,9 @@ describe("Merchant Sidecar E2E (HD Invoices, Partial, Auto-Receive, Cold Sweep, 
     let nowSec = 1_750_000_000;
     const events: Array<{ event: string; invoiceId: string; status: string; latePayment: boolean }> = [];
 
-    // Minimal stateful mock Nano RPC tracking accounts, receivables, and verifying signatures!
-    const accounts = new Map<string, { frontier: string; balance: bigint; rep: string }>();
-    const receivables = new Map<string, Map<string, bigint>>();
-    const sweptToCold: Array<{ hash: string; to: string; amount: bigint }> = [];
-
-    const seedReceivable = (addr: string, hash: string, amountRaw: bigint) => {
-      let m = receivables.get(addr);
-      if (!m) {
-        m = new Map();
-        receivables.set(addr, m);
-      }
-      m.set(hash, amountRaw);
-    };
+    // Honest mock node: checks signatures, chain order and amounts.
+    const node = new MockNode();
+    const nodeFetch = node.fetch();
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -63,57 +51,7 @@ describe("Merchant Sidecar E2E (HD Invoices, Partial, Auto-Receive, Cold Sweep, 
         return new Response("ok", { status: 200 });
       }
 
-      const body = JSON.parse(String(init?.body ?? "{}")) as {
-        action?: string;
-        account?: string;
-        subtype?: string;
-        block?: SignedStateBlock;
-      };
-
-      if (body.action === "account_info" && body.account) {
-        const a = accounts.get(body.account);
-        if (!a) return Response.json({ error: "Account not found" });
-        return Response.json({
-          frontier: a.frontier,
-          balance: a.balance.toString(),
-          representative: a.rep,
-        });
-      }
-
-      if (body.action === "receivable" && body.account) {
-        const m = receivables.get(body.account);
-        const blocks: Record<string, { amount: string; source: string }> = {};
-        if (m) {
-          for (const [h, amt] of m.entries()) {
-            blocks[h] = { amount: amt.toString(), source: COLD_ADDRESS };
-          }
-        }
-        return Response.json({ blocks });
-      }
-
-      if (body.action === "work_generate") {
-        return Response.json({ work: "0123456789abcdef" });
-      }
-
-      if (body.action === "process" && body.block) {
-        const b = body.block;
-        const pubKey = tools.addressToPublicKey(b.account);
-        expect(tools.verifyBlock(pubKey, b)).toBe(true);
-        const hash = computeStateBlockHash(b)!;
-        const nextBal = BigInt(b.balance);
-        if (body.subtype === "receive") {
-          receivables.get(b.account)?.delete(b.link.toUpperCase());
-          accounts.set(b.account, { frontier: hash, balance: nextBal, rep: b.representative });
-        } else if (body.subtype === "send") {
-          const prev = accounts.get(b.account)!;
-          const sentAmt = prev.balance - nextBal;
-          accounts.set(b.account, { frontier: hash, balance: nextBal, rep: b.representative });
-          sweptToCold.push({ hash, to: tools.publicKeyToAddress(b.link), amount: sentAmt });
-        }
-        return Response.json({ hash });
-      }
-
-      return Response.json({ error: "Unhandled RPC action" });
+      return nodeFetch(input, init);
     };
 
     sidecar = await createMerchantSidecar({
@@ -127,6 +65,8 @@ describe("Merchant Sidecar E2E (HD Invoices, Partial, Auto-Receive, Cold Sweep, 
       webhookRetryDelaysMs: [0],
       pollIntervalMs: 0,
       fetchImpl: mockFetch,
+      ephemeral: true,
+      devPow: true,
       nowSeconds: () => nowSec,
       port: 0,
     });
@@ -165,7 +105,7 @@ describe("Merchant Sidecar E2E (HD Invoices, Partial, Auto-Receive, Cold Sweep, 
     expect(qrRes.headers.get("content-security-policy")).toContain("sandbox");
 
     // 4. Partial payment (0.002 XNO) on invA -> partial + pocketed, NOT swept yet
-    seedReceivable(invA.depositAddress, "1".repeat(64), xnoToRaw("0.002"));
+    node.pay(invA.depositAddress, xnoToRaw("0.002"));
     await sidecar.settler.recheckInvoice(invA.id);
     const afterPartial = sidecar.store.get(invA.id)!;
     expect(afterPartial.status).toBe("partial");
@@ -173,21 +113,21 @@ describe("Merchant Sidecar E2E (HD Invoices, Partial, Auto-Receive, Cold Sweep, 
     expect(afterPartial.sweepHash).toBeUndefined();
 
     // 5. Remaining payment (0.003 XNO) on invA -> paid -> pocketed -> auto-swept to COLD_ADDRESS!
-    seedReceivable(invA.depositAddress, "2".repeat(64), xnoToRaw("0.003"));
+    node.pay(invA.depositAddress, xnoToRaw("0.003"));
     await sidecar.settler.recheckInvoice(invA.id);
     const afterPaid = sidecar.store.get(invA.id)!;
     expect(afterPaid.status).toBe("swept");
     expect(afterPaid.receiveHashes.length).toBe(2);
     expect(afterPaid.sweepHash).toMatch(/^[0-9A-F]{64}$/);
-    expect(sweptToCold[0].to).toBe(COLD_ADDRESS);
-    expect(sweptToCold[0].amount).toBe(xnoToRaw("0.005"));
+    expect(node.received(COLD_ADDRESS)).toBe(xnoToRaw("0.005"));
 
     // 6. Expiry & late payment on invB -> still swept to cold storage!
     nowSec += 120;
+    node.now = nowSec;
     await sidecar.settler.recheckInvoice(invB.id);
     expect(sidecar.store.get(invB.id)!.status).toBe("expired");
 
-    seedReceivable(invB.depositAddress, "3".repeat(64), xnoToRaw("0.005"));
+    node.pay(invB.depositAddress, xnoToRaw("0.005"));
     await sidecar.settler.recheckInvoice(invB.id);
     const lateB = sidecar.store.get(invB.id)!;
     expect(lateB.status).toBe("expired");
@@ -208,43 +148,13 @@ describe("Merchant Sidecar E2E (HD Invoices, Partial, Auto-Receive, Cold Sweep, 
   });
 
   it("does not double-count post-sweep retries and cleans up invoiceLocks", async () => {
-    let failWork = true;
-    const accounts = new Map<string, { frontier: string; balance: bigint; rep: string }>();
-    const receivables = new Map<string, Map<string, bigint>>();
-
-    const mockFetch: typeof fetch = async (_input, init) => {
-      const body = JSON.parse(String(init?.body ?? "{}")) as {
-        action?: string;
-        account?: string;
-        subtype?: string;
-        block?: SignedStateBlock;
-      };
-      if (body.action === "account_info" && body.account) {
-        const a = accounts.get(body.account);
-        if (!a) return Response.json({ error: "Account not found" });
-        return Response.json({ frontier: a.frontier, balance: a.balance.toString(), representative: a.rep });
-      }
-      if (body.action === "receivable" && body.account) {
-        const m = receivables.get(body.account);
-        const blocks: Record<string, { amount: string; source: string }> = {};
-        if (m) {
-          for (const [h, amt] of m.entries()) blocks[h] = { amount: amt.toString(), source: COLD_ADDRESS };
-        }
-        return Response.json({ blocks });
-      }
-      if (body.action === "work_generate") {
-        if (failWork) return Response.json({ error: "work unavailable" }, { status: 503 });
-        return Response.json({ work: "0123456789abcdef" });
-      }
-      if (body.action === "process" && body.block) {
-        const b = body.block;
-        const hash = computeStateBlockHash(b)!;
-        if (body.subtype === "receive") receivables.get(b.account)?.delete(b.link.toUpperCase());
-        accounts.set(b.account, { frontier: hash, balance: BigInt(b.balance), rep: b.representative });
-        return Response.json({ hash });
-      }
-      return Response.json({ error: "Unhandled" });
-    };
+    let failProcess = true;
+    const node = new MockNode();
+    const mockFetch = node.fetch((body) =>
+      body.action === "process" && failProcess
+        ? Response.json({ error: "unavailable" }, { status: 503 })
+        : undefined
+    );
 
     let nowSec = 1_750_000_000;
     sidecar = await createMerchantSidecar({
@@ -254,31 +164,33 @@ describe("Merchant Sidecar E2E (HD Invoices, Partial, Auto-Receive, Cold Sweep, 
       rpcUrl: "https://mock-rpc.local",
       pollIntervalMs: 0,
       fetchImpl: mockFetch,
+      ephemeral: true,
+      devPow: true,
       nowSeconds: () => nowSec,
       port: 0,
     });
 
-    const inv = sidecar.createInvoice({ amountXno: "0.010", ttlSeconds: 60 });
+    const inv = await sidecar.createInvoice({ amountXno: "0.010", ttlSeconds: 60 });
 
     // Partial 0.004 XNO expires and sweeps
-    failWork = false;
-    receivables.set(inv.depositAddress, new Map([["a".repeat(64), xnoToRaw("0.004")]]));
+    failProcess = false;
+    node.pay(inv.depositAddress, xnoToRaw("0.004"));
     nowSec += 120;
     await sidecar.settler.recheckInvoice(inv.id);
     expect(sidecar.store.get(inv.id)!.sweepHashes?.length).toBe(1);
     expect(sidecar.store.get(inv.id)!.receivedRaw).toBe(xnoToRaw("0.004").toString());
 
-    // Late 0.001 XNO arrives, work_generate fails across 4 retries -> MUST stay 0.005 XNO!
-    failWork = true;
-    receivables.set(inv.depositAddress, new Map([["b".repeat(64), xnoToRaw("0.001")]]));
+    // Late 0.001 XNO arrives, broadcasting fails across 4 retries -> MUST stay 0.005 XNO!
+    failProcess = true;
+    node.pay(inv.depositAddress, xnoToRaw("0.001"));
     for (let i = 0; i < 4; i++) {
       await expect(sidecar.settler.recheckInvoice(inv.id)).rejects.toThrow();
     }
     expect(sidecar.store.get(inv.id)!.receivedRaw).toBe(xnoToRaw("0.005").toString());
     expect(sidecar.store.get(inv.id)!.latePayment).toBe(false);
 
-    // Work recovers; sweepInvoice processes and appends second sweep hash
-    failWork = false;
+    // The node recovers; sweepInvoice processes and appends second sweep hash
+    failProcess = false;
     await sidecar.settler.sweepInvoice(inv.id);
     expect(sidecar.store.get(inv.id)!.sweepHashes?.length).toBe(2);
 
@@ -287,19 +199,19 @@ describe("Merchant Sidecar E2E (HD Invoices, Partial, Auto-Receive, Cold Sweep, 
     expect(locks.size).toBe(0);
 
     // Simulate a legacy swept invoice upgrading across TWO subsequent payments
-    const legacy = sidecar.createInvoice({ amountXno: "0.010", ttlSeconds: 60 });
+    const legacy = await sidecar.createInvoice({ amountXno: "0.010", ttlSeconds: 60 });
     legacy.status = "expired";
     legacy.receivedRaw = xnoToRaw("0.004").toString();
     legacy.sweepHash = "c".repeat(64).toUpperCase();
     legacy.receivedByTx = {};
     legacy.legacyReceivedBaseRaw = undefined;
 
-    receivables.set(legacy.depositAddress, new Map([["d".repeat(64), xnoToRaw("0.001")]]));
+    node.pay(legacy.depositAddress, xnoToRaw("0.001"));
     await sidecar.settler.recheckInvoice(legacy.id);
     expect(sidecar.store.get(legacy.id)!.receivedRaw).toBe(xnoToRaw("0.005").toString());
     expect(sidecar.store.get(legacy.id)!.legacyReceivedBaseRaw).toBe(xnoToRaw("0.004").toString());
 
-    receivables.set(legacy.depositAddress, new Map([["e".repeat(64), xnoToRaw("0.002")]]));
+    node.pay(legacy.depositAddress, xnoToRaw("0.002"));
     await sidecar.settler.recheckInvoice(legacy.id);
     expect(sidecar.store.get(legacy.id)!.receivedRaw).toBe(xnoToRaw("0.007").toString());
   });
@@ -311,6 +223,7 @@ describe("Merchant Sidecar E2E (HD Invoices, Partial, Auto-Receive, Cold Sweep, 
         apiKey: API_KEY,
         rpcUrl: "https://mock-rpc.local",
         publicUrl: "javascript:alert(1)",
+        ephemeral: true,
         pollIntervalMs: 0,
         port: 0,
       })
@@ -332,6 +245,8 @@ describe("Merchant Sidecar E2E (HD Invoices, Partial, Auto-Receive, Cold Sweep, 
         apiKey: API_KEY,
         rpcUrl: "https://mock-rpc.local",
         wsUrl: `ws://127.0.0.1:${wsPort}`,
+        ephemeral: true,
+        fetchImpl: new MockNode().fetch(),
         corsOrigin: "*",
         pollIntervalMs: 0,
         port: 0,
@@ -341,13 +256,13 @@ describe("Merchant Sidecar E2E (HD Invoices, Partial, Auto-Receive, Cold Sweep, 
       await new Promise((r) => setTimeout(r, 80));
 
       // Creating first invoice MUST send action: "subscribe" (not "update")
-      const inv = sidecar.createInvoice({ amountXno: "0.01" });
+      const inv = await sidecar.createInvoice({ amountXno: "0.01" });
       await new Promise((r) => setTimeout(r, 80));
       expect(receivedWsActions[0]?.action).toBe("subscribe");
       expect(receivedWsActions[0]?.options?.accounts).toEqual([inv.depositAddress]);
 
       // Second invoice sends "update"
-      sidecar.createInvoice({ amountXno: "0.02" });
+      await sidecar.createInvoice({ amountXno: "0.02" });
       await new Promise((r) => setTimeout(r, 80));
       expect(receivedWsActions[1]?.action).toBe("update");
 

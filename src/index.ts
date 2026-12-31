@@ -14,6 +14,7 @@ export {
   type WebhookDispatcherOptions,
 } from "./webhooks";
 export {
+  AddressCheckError,
   InvoiceSettler,
   type InvoiceSettlerOptions,
 } from "./settler";

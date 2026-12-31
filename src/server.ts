@@ -6,7 +6,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderSVG } from "uqr";
 import { HdMerchantWallet } from "./hd-wallet";
-import { InvoiceSettler } from "./settler";
+import { lockStateFile } from "./lock";
+import { AddressCheckError, InvoiceSettler } from "./settler";
 import { InvoiceStore } from "./store";
 import {
   isValidNanoAddress,
@@ -38,13 +39,21 @@ export interface MerchantSidecarInstance {
   readonly store: InvoiceStore;
   readonly settler: InvoiceSettler;
   readonly wallet: HdMerchantWallet;
+  /** Asynchronous because the deposit address is first checked to be unused on the network. */
   createInvoice(input: {
     amountXno: string;
     ttlSeconds?: number;
     orderId?: string;
     metadata?: Record<string, string>;
-  }): InvoiceRecord;
+  }): Promise<InvoiceRecord>;
   close(): Promise<void>;
+}
+
+/** The caller sent an invoice that can never be created. */
+class InvoiceInputError extends Error {}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 function sha256(s: string): Buffer {
@@ -169,6 +178,44 @@ function toPublicInvoice(inv: InvoiceRecord) {
 export async function createMerchantSidecar(
   options: MerchantSidecarOptions
 ): Promise<MerchantSidecarInstance> {
+  if (!options.stateFile && options.ephemeral !== true) {
+    throw new Error(
+      "stateFile is required: without it a restart reuses deposit addresses and forgets payments. Pass ephemeral: true (--ephemeral) only for tests and demos."
+    );
+  }
+  let instance: MerchantSidecarInstance | undefined;
+  let closing: Promise<void> | undefined;
+  const lock = options.stateFile
+    ? lockStateFile(options.stateFile, () => {
+        console.error(
+          "[nano-merchant-sidecar] Another process took over the state file; this sidecar stops."
+        );
+        void close().finally(() => options.onStateFileLost?.());
+      })
+    : undefined;
+  const close = (): Promise<void> => {
+    closing ??= (async () => {
+      try {
+        await instance?.close();
+      } finally {
+        lock?.release();
+      }
+    })();
+    return closing;
+  };
+  try {
+    instance = await startSidecar(options, lock && (() => lock.assertHeld()));
+    return { ...instance, close };
+  } catch (err) {
+    lock?.release();
+    throw err;
+  }
+}
+
+async function startSidecar(
+  options: MerchantSidecarOptions,
+  beforeWrite?: () => void
+): Promise<MerchantSidecarInstance> {
   if (!options.apiKey || options.apiKey.trim().length < 16) {
     throw new Error("apiKey must be at least 16 characters");
   }
@@ -205,6 +252,7 @@ export async function createMerchantSidecar(
   const store = new InvoiceStore({
     stateFile: options.stateFile,
     seedFingerprint: wallet.seedFingerprint,
+    beforeWrite,
   });
   const webhooks = new WebhookDispatcher({
     webhookUrl: options.webhookUrl,
@@ -227,35 +275,54 @@ export async function createMerchantSidecar(
     devPow: options.devPow,
     fetchImpl: options.fetchImpl,
     nowSeconds: getNow,
+    rpcQuorum: options.rpcQuorum,
+    archiveAfterDays: options.archiveAfterDays,
+    confirmPollMs: options.confirmPollMs,
+    epochSigners: options.epochSigners,
   });
 
   let baseUrl = `http://${urlHost}:${port}`;
 
-  const createInvoice = (input: {
+  // One allocation at a time, so two requests can never check and take the same index.
+  let allocation: Promise<unknown> = Promise.resolve();
+
+  const createInvoice = async (input: {
     amountXno: string;
     ttlSeconds?: number;
     orderId?: string;
     metadata?: Record<string, string>;
-  }): InvoiceRecord => {
-    const amountRaw = xnoToRaw(input.amountXno);
+  }): Promise<InvoiceRecord> => {
+    let amountRaw: bigint;
+    try {
+      amountRaw = xnoToRaw(input.amountXno);
+    } catch (err) {
+      throw new InvoiceInputError(errorMessage(err));
+    }
     if (amountRaw <= 0n) {
-      throw new Error("amountXno must be greater than zero");
+      throw new InvoiceInputError("amountXno must be greater than zero");
     }
     const ttl =
       input.ttlSeconds === undefined ? 900 : Math.floor(input.ttlSeconds);
     if (!Number.isInteger(ttl) || ttl < 60 || ttl > 86_400) {
-      throw new Error("ttlSeconds must be an integer between 60 and 86400");
+      throw new InvoiceInputError("ttlSeconds must be an integer between 60 and 86400");
     }
-    const inv = store.allocateIndexAndCreateInvoice({
-      deriveAddress: (idx) => wallet.deriveDepositAddress(idx).address,
-      amountRaw,
-      ttlSeconds: ttl,
-      nowSeconds: getNow(),
-      orderId: input.orderId,
-      metadata: input.metadata,
+    const created = allocation.then(async () => {
+      const minAccountIndex = await settler.findUnusedAccountIndex();
+      return store.allocateIndexAndCreateInvoice({
+        deriveAddress: (idx) => wallet.deriveDepositAddress(idx).address,
+        minAccountIndex,
+        amountRaw,
+        ttlSeconds: ttl,
+        nowSeconds: getNow(),
+        orderId: input.orderId,
+        metadata: input.metadata,
+        onCreate: (inv) => webhooks.enqueue("invoice.created", inv),
+      });
     });
+    allocation = created.catch(() => {});
+    const inv = await created;
     settler.trackInvoice(inv);
-    webhooks.emit("invoice.created", inv);
+    webhooks.kick();
     return inv;
   };
 
@@ -448,7 +515,7 @@ export async function createMerchantSidecar(
           return;
         }
         try {
-          const inv = createInvoice({
+          const inv = await createInvoice({
             amountXno: body.amountXno,
             ttlSeconds: body.ttlSeconds,
             orderId,
@@ -459,7 +526,11 @@ export async function createMerchantSidecar(
             checkoutUrl: `${baseUrl}/checkout/${inv.id}`,
           });
         } catch (err) {
-          sendJson(res, 400, { error: err instanceof Error ? err.message : "Invalid invoice" });
+          const status =
+            err instanceof InvoiceInputError ? 400 : err instanceof AddressCheckError ? 503 : 500;
+          sendJson(res, status, {
+            error: status === 500 ? "Could not create the invoice" : errorMessage(err),
+          });
         }
         return;
       }
@@ -494,7 +565,13 @@ export async function createMerchantSidecar(
           return;
         }
         if (method === "POST" && action === "recheck") {
-          const inv = await settler.recheckInvoice(id);
+          let inv: InvoiceRecord | undefined;
+          try {
+            inv = await settler.recheckInvoice(id);
+          } catch (err) {
+            sendJson(res, 502, { error: errorMessage(err) });
+            return;
+          }
           if (!inv) {
             sendJson(res, 404, { error: "Invoice not found" });
             return;
@@ -507,7 +584,13 @@ export async function createMerchantSidecar(
             sendJson(res, 400, { error: "Cold sweep is not configured (--sweep-to)" });
             return;
           }
-          const inv = await settler.sweepInvoice(id);
+          let inv: InvoiceRecord | undefined;
+          try {
+            inv = await settler.sweepInvoice(id);
+          } catch (err) {
+            sendJson(res, 502, { error: errorMessage(err) });
+            return;
+          }
           if (!inv) {
             sendJson(res, 404, { error: "Invoice not found" });
             return;
@@ -521,6 +604,21 @@ export async function createMerchantSidecar(
         const limitParam = url.searchParams.get("limit");
         const limit = limitParam && /^\d+$/.test(limitParam) ? Number(limitParam) : 50;
         sendJson(res, 200, { deliveries: store.listDeliveries(limit) });
+        return;
+      }
+
+      const resendMatch = /^\/api\/webhooks\/deliveries\/(wh_[0-9a-f]{20})\/resend$/.exec(url.pathname);
+      if (method === "POST" && resendMatch) {
+        if (!options.webhookUrl) {
+          sendJson(res, 400, { error: "Webhooks are not configured (--webhook-url)" });
+          return;
+        }
+        const delivery = webhooks.resend(resendMatch[1]);
+        if (!delivery) {
+          sendJson(res, 404, { error: "Delivery not found" });
+          return;
+        }
+        sendJson(res, 202, { delivery });
         return;
       }
 
@@ -562,6 +660,7 @@ export async function createMerchantSidecar(
     configuredPublicUrl ?? `http://${formatHostForUrl(displayHost)}:${actualPort}`;
 
   settler.start();
+  webhooks.kick();
 
   return {
     host,
@@ -573,7 +672,11 @@ export async function createMerchantSidecar(
     createInvoice,
     close: async () => {
       await settler.close();
-      await webhooks.close();
+      try {
+        await webhooks.close();
+      } catch (err) {
+        console.error(`[nano-merchant-sidecar] Could not save state on closing: ${errorMessage(err)}`);
+      }
       server.closeIdleConnections?.();
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
